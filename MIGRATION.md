@@ -128,6 +128,8 @@ bundle must be regenerated after every committed production change.
 - CLI requires `-c/--config` before the subcommand; cron uses that order.
 - Cron timezone correction: the installed Debian cron ignores `CRON_TZ` for
   scheduling, so the tracked dispatcher admits only the intended UTC slots.
+- Social catalog reads use SQLite's immutable read-only mode so Apache's
+  `www-data` process never needs write access to the pipeline's WAL directory.
 - `refresh` publishes new Commons uploads without advancing the archive;
   one UTC `run` publishes the daily batch of two archive items.
 - /opt/spokenpod owned by talbert (bytecode cache, sudo-less commits).

@@ -138,7 +138,10 @@ class State:
 
     def episode_is_published(self, pageid: int) -> bool:
         try:
-            cat = sqlite3.connect("file:%s?mode=ro" % self.catalog_path,
+            # The pipeline owns a persistent WAL database. Apache's www-data
+            # user must not write beside it, so bypass WAL shared-memory setup
+            # for this short-lived, read-only publication check.
+            cat = sqlite3.connect("file:%s?mode=ro&immutable=1" % self.catalog_path,
                                   uri=True, timeout=5)
         except sqlite3.Error:
             raise ApiError(503, "episode catalog unavailable")
