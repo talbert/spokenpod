@@ -31,7 +31,7 @@ event into layer-1 forever. That is the cheapest insurance in the project
   of the host's local timezone; the database, quota ledger, status output, feed
   dates, and file logs also use UTC.
 - Cron: `refresh` every two hours at :17 for new uploads; one archive `run` at
-  15:47 UTC. Current policy is one batch of three archive episodes/day.
+  15:47 UTC. Current policy is one batch of two archive episodes/day.
 - Directories: NOT YET SUBMITTED. When submitted, record here the exact
   URL given to Apple Podcasts Connect and Spotify for Creators. That URL
   becomes the thing layers 1 and 2 protect.
@@ -127,7 +127,7 @@ bundle must be regenerated after every committed production change.
   because mod_alias outranks mod_wsgi and was shadowing /podcast/api.
 - CLI requires `-c/--config` before the subcommand; cron uses that order.
 - `refresh` publishes new Commons uploads without advancing the archive;
-  one UTC `run` publishes the daily batch of three archive items.
+  one UTC `run` publishes the daily batch of two archive items.
 - /opt/spokenpod owned by talbert (bytecode cache, sudo-less commits).
 - podcast:guid pinning (layer 3 above).
 - Masthead pluralization ("1 episode").

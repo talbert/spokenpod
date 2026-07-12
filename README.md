@@ -9,7 +9,7 @@ optional community votes and comments. Built for a Debian 11-era box
 Two programs, no framework:
 
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
-  genuinely new uploads promptly. One daily `run` releases three archive
+  genuinely new uploads promptly. One daily `run` releases two archive
   recordings as a batch, respecting `drip_per_day` and `archive_per_run`.
   Single file, stdlib + `requests`, state in one SQLite database.
 * `social_api.py`, a small WSGI app for votes and comments. Optional: the
