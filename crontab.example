@@ -1,8 +1,4 @@
 # BEGIN spokenpod
-CRON_TZ=UTC
-TZ=UTC
-# Publish new Commons uploads within two hours without advancing the archive.
-17 */2 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini refresh >> /var/lib/spokenpod/cron.out 2>&1
-# Release the daily archive allowance as one batch at 15:47 UTC.
-47 15 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run >> /var/lib/spokenpod/cron.out 2>&1
+# Debian cron uses the machine timezone. The dispatcher checks UTC explicitly.
+17,47 * * * * /opt/spokenpod/cron-dispatch.sh >> /var/lib/spokenpod/cron.out 2>&1
 # END spokenpod

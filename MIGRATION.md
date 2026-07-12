@@ -27,9 +27,9 @@ event into layer-1 forever. That is the cheapest insurance in the project
   Podcasting 2.0 spec and never re-derived, even if the URL changes)
 - Episode GUIDs: `spokenpod-commons-<Commons pageid>` (stable forever;
   apps never re-download or duplicate across any migration)
-- Time basis: UTC throughout. `CRON_TZ=UTC` fixes the schedule independently
-  of the host's local timezone; the database, quota ledger, status output, feed
-  dates, and file logs also use UTC.
+- Time basis: UTC throughout. PureOS/Debian cron does not support per-user
+  `CRON_TZ`, so `cron-dispatch.sh` gates execution using `date -u`. The
+  database, quota ledger, status output, feed dates, and file logs use UTC.
 - Cron: `refresh` every two hours at :17 for new uploads; one archive `run` at
   15:47 UTC. Current policy is one batch of two archive episodes/day.
 - Directories: NOT YET SUBMITTED. When submitted, record here the exact
@@ -126,6 +126,8 @@ bundle must be regenerated after every committed production change.
 - Apache: `AliasMatch ^/podcast(?!/api)(.*)$` instead of plain Alias,
   because mod_alias outranks mod_wsgi and was shadowing /podcast/api.
 - CLI requires `-c/--config` before the subcommand; cron uses that order.
+- Cron timezone correction: the installed Debian cron ignores `CRON_TZ` for
+  scheduling, so the tracked dispatcher admits only the intended UTC slots.
 - `refresh` publishes new Commons uploads without advancing the archive;
   one UTC `run` publishes the daily batch of two archive items.
 - /opt/spokenpod owned by talbert (bytecode cache, sudo-less commits).

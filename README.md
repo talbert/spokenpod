@@ -51,7 +51,7 @@ needed for votes/comments.
 ```
 sudo mkdir -p /opt/spokenpod /etc/spokenpod
 sudo install -d -o YOUR_USER /var/lib/spokenpod /var/www/podcast
-sudo cp spokenpod.py social_api.py /opt/spokenpod/
+sudo cp spokenpod.py social_api.py cron-dispatch.sh /opt/spokenpod/
 sudo cp config.example.ini /etc/spokenpod/config.ini
 sudo nano /etc/spokenpod/config.ini        # title, emails, base_url, salt
 python3 /opt/spokenpod/spokenpod.py selftest
@@ -80,17 +80,12 @@ sudo -u www-data python3 /opt/spokenpod/social_api.py \
      -c /etc/spokenpod/config.ini selftest
 ```
 
-Cron (one box only; see Migration). Both the schedule and daily quota use UTC.
-Refresh every two hours for new uploads, and release the archive as one batch:
+Cron (one box only; see Migration). Debian cron schedules in the machine's
+timezone and does not support per-user `CRON_TZ`, so an hourly dispatcher
+checks UTC explicitly. It refreshes every two hours and releases one batch:
 
 ```
-CRON_TZ=UTC
-TZ=UTC
-17 */2 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock \
-  /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini refresh \
-  >> /var/lib/spokenpod/cron.out 2>&1
-47 15 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock \
-  /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run \
+17,47 * * * * /opt/spokenpod/cron-dispatch.sh \
   >> /var/lib/spokenpod/cron.out 2>&1
 ```
 
