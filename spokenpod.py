@@ -239,6 +239,7 @@ def atomic_write_bytes(path: str, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+        os.chmod(tmp, 0o644)  # mkstemp is 0600
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -2356,6 +2357,7 @@ def cmd_selftest() -> int:
 # --------------------------------------------------------------------------
 
 def main(argv: Optional[List[str]] = None) -> int:
+    os.umask(0o022)
     parser = argparse.ArgumentParser(
         prog="spokenpod",
         description="Spoken Wikipedia -> podcast feed + site generator")
