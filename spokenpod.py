@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spokenpod 2.0 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+spokenpod 2.1 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
 into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
 with search, per-episode article imagery, and optional community votes/comments.
 
 Runs on Debian 11-era Python (3.9+). Dependencies: python3-requests, ffmpeg;
 optional: python3-mutagen (embeds chapter images in MP3s).
 
-Pipeline (one `run`):
+Pipeline (one `run`, or a new-upload-only `refresh`):
     scan      full category scan on Commons -> upsert catalog rows (SQLite)
-    select    all pending genuinely-new uploads + up to `drip_per_day` archive items
+    select    all pending genuinely-new uploads + at most `archive_per_run`
+              archive items, without exceeding `drip_per_day` in one UTC day
     enrich    imageinfo (url/sha1/license/reader/first-upload) + globalusage ->
               article; enwiki extract + quality assessment; the article revision
               current when the recording was first uploaded; that revision's
@@ -27,8 +28,9 @@ degrades gracefully when it is absent.
 Design contracts (HDZ):
   * Episode status is one of {discovered, published, error, gone}; `published`
     implies mp3_file/mp3_bytes/duration_s are set and the file exists on disk.
-  * A daily run is idempotent: the archive drip counts rows already published
-    today (UTC), so re-running tops up to the quota instead of exceeding it.
+  * Archive publishing is idempotent: runs count rows already published today
+    (UTC), cap each invocation, and never exceed the daily quota. `refresh`
+    skips the archive drip entirely while still publishing new uploads.
   * feed.xml, chapters JSON, episodes.json, and the HTML pages derive only
     from database state; a rebuild yields byte-identical output.
   * `assert` is never load-bearing (stripped under -O); require()/ensure()
@@ -94,7 +96,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -314,6 +316,7 @@ class Config:
 
         # [pipeline]
         self.drip_per_day = getint("pipeline", "drip_per_day", 1, 0, 100)
+        self.archive_per_run = getint("pipeline", "archive_per_run", 1, 1, 100)
         self.bitrate_kbps = getint("pipeline", "bitrate_kbps", 96, 32, 320)
         self.mono = getbool("pipeline", "mono", True)
         self.loudnorm = getbool("pipeline", "loudnorm", True)
@@ -1205,6 +1208,11 @@ def archive_published_today(conn: sqlite3.Connection) -> int:
     ).fetchone()["n"]
 
 
+def archive_quota_for_run(cfg: Config, conn: sqlite3.Connection) -> int:
+    remaining = max(0, cfg.drip_per_day - archive_published_today(conn))
+    return min(remaining, cfg.archive_per_run)
+
+
 def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
                             limit: int) -> List[int]:
     rows = conn.execute(
@@ -1215,7 +1223,8 @@ def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
 
 
 def select_and_publish(cfg: Config, session: requests.Session,
-                       conn: sqlite3.Connection) -> Dict[str, int]:
+                       conn: sqlite3.Connection,
+                       include_archive: bool = True) -> Dict[str, int]:
     stats = {"new_published": 0, "archive_published": 0, "failed": 0}
 
     for pid in pick_new_uploads(cfg, conn):
@@ -1224,12 +1233,15 @@ def select_and_publish(cfg: Config, session: requests.Session,
         else:
             stats["failed"] += 1
 
-    # Idempotent daily quota: count what's already out today (UTC), top up.
+    if not include_archive:
+        return stats
+
+    # Count today's archive publications and cap both the day and this run.
     already = archive_published_today(conn)
-    quota = max(0, cfg.drip_per_day - already)
-    if already:
-        log.info("archive drip: %d already published today, quota remaining %d",
-                 already, quota)
+    remaining = max(0, cfg.drip_per_day - already)
+    quota = min(remaining, cfg.archive_per_run)
+    log.info("archive drip: %d published today, %d remaining, publishing up to %d",
+             already, remaining, quota)
     if quota:
         for pid in pick_archive_candidates(cfg, conn, limit=quota * 4 + 8):
             if stats["archive_published"] >= quota:
@@ -1926,6 +1938,23 @@ def cmd_run(cfg: Config) -> int:
     return 0
 
 
+def cmd_refresh(cfg: Config) -> int:
+    """Publish genuinely new uploads promptly without advancing the archive."""
+    cfg.ensure_dirs()
+    lock = acquire_lock(cfg)  # noqa: F841 (held until exit)
+    check_environment(cfg)
+    conn = db_connect(cfg)
+    session = build_session(cfg)
+    scan_categories(cfg, session, conn)
+    stats = select_and_publish(cfg, session, conn, include_archive=False)
+    render_chapters(cfg, conn)
+    render_feed(cfg, conn)
+    render_site(cfg, conn)
+    log.info("refresh complete: %d new-upload published, %d failed",
+             stats["new_published"], stats["failed"])
+    return 0
+
+
 def cmd_rebuild(cfg: Config) -> int:
     cfg.ensure_dirs()
     conn = db_connect(cfg)
@@ -1952,6 +1981,8 @@ def cmd_status(cfg: Config) -> int:
         years = pend / max(1, cfg.drip_per_day) / 365.25
         print("  archive backlog: %d (~%.1f years at %d/day)"
               % (pend, years, cfg.drip_per_day))
+    print("  archive cadence: %d/day, at most %d/run"
+          % (cfg.drip_per_day, cfg.archive_per_run))
     print("  published today (UTC): %d archive + %d new" % (
         archive_published_today(conn),
         conn.execute("SELECT COUNT(*) n FROM episodes WHERE is_new_upload=1 AND"
@@ -2009,7 +2040,7 @@ def _selftest_config(tmp: str) -> "Config":
             "owner_email = a@example.test\nbase_url = https://example.test/podcast\n"
             "category = Society & Culture\n"
             "[source]\ncontact = a@example.test\n"
-            "[pipeline]\ndrip_per_day = 2\n"
+            "[pipeline]\ndrip_per_day = 2\narchive_per_run = 1\n"
             "[paths]\ndata_dir = %s\nweb_dir = %s\n"
             % (os.path.join(tmp, "data"), os.path.join(tmp, "web")))
     return Config(path)
@@ -2149,12 +2180,13 @@ def cmd_selftest() -> int:
         ensure(pick_archive_candidates(cfg, conn, 2) == [2, 4],
                "drip follows stable random rank")
         ensure(archive_published_today(conn) == 0, "quota starts empty")
+        ensure(archive_quota_for_run(cfg, conn) == 1, "per-run cap applies")
         with conn:
             conn.execute("UPDATE episodes SET status=?, published_at=? WHERE pageid=2",
                          (ST_PUBLISHED, iso(utcnow())))
         ensure(archive_published_today(conn) == 1, "today's publishes counted")
-        ensure(max(0, cfg.drip_per_day - archive_published_today(conn)) == 1,
-               "idempotent top-up quota")
+        ensure(archive_quota_for_run(cfg, conn) == 1,
+               "idempotent daily quota leaves one slot")
         with conn:  # pageid 2 has no mp3 file; put it back so later tests are clean
             conn.execute("UPDATE episodes SET status=?, published_at=NULL"
                          " WHERE pageid=2", (ST_DISCOVERED,))
@@ -2373,7 +2405,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     for name, hlp in [
             ("init", "create directories, database, and the drip epoch"),
             ("scan", "scan Commons categories into the catalog (no publishing)"),
-            ("run", "scan + publish today's episodes + render everything"),
+            ("refresh", "scan + publish new uploads only + render everything"),
+            ("run", "refresh + publish one scheduled archive batch"),
             ("rebuild", "re-render chapters/feed/site/episodes.json from the DB"),
             ("status", "show catalog counts and the upcoming drip"),
             ("selftest", "offline smoke test (no network, uses a temp dir)")]:
@@ -2391,7 +2424,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     setup_logging(cfg, args.verbose)
     try:
-        return {"init": cmd_init, "scan": cmd_scan, "run": cmd_run,
+        return {"init": cmd_init, "scan": cmd_scan, "refresh": cmd_refresh,
+                "run": cmd_run,
                 "rebuild": cmd_rebuild, "status": cmd_status}[args.command](cfg)
     except FatalError as exc:
         log.error("%s", exc)

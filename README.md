@@ -1,0 +1,238 @@
+# spokenpod v2
+
+Turns Wikimedia Commons' **Spoken English Wikipedia** recordings (~2,650
+files) into a self-hosted podcast: RSS 2.0 + iTunes tags, normalized MP3s,
+per-episode article imagery and chapters, a searchable episode site, and
+optional community votes and comments. Built for a Debian 11-era box
+(latrian: PureOS 10, Apache, Let's Encrypt) and portable to any VPS.
+
+Two programs, no framework:
+
+* `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
+  genuinely new uploads promptly. Three scheduled `run` jobs also release the
+  archive gradually, respecting `drip_per_day` and `archive_per_run`. Single
+  file, stdlib + `requests`, state in one SQLite database.
+* `social_api.py`, a small WSGI app for votes and comments. Optional: the
+  site hides those widgets automatically when the API is absent.
+
+## What v2 adds over v1
+
+* **Search page** (`archive.html`): filter the whole catalog by title/reader
+  text, reader name, article quality rating, audio length, recording year,
+  publish date, and vote score, with eight sort orders. Client-side over a
+  single `episodes.json`, so the server stays static files.
+* **Article imagery**: for each episode, the pipeline finds the enwiki
+  article revision that was current when the recording was first uploaded,
+  extracts that revision's images (Wikimedia Commons files only), and
+  self-hosts resized copies.
+* **Episode artwork**: the first article image, letterboxed onto a 1400 px
+  square, becomes per-episode `itunes:image` art and the MP3's cover.
+* **Chapters**: the images become evenly spaced chapters, delivered three
+  ways: Podcasting 2.0 `podcast:chapters` JSON, ID3 CTOC/CHAP frames with
+  embedded pictures (via `python3-mutagen`), and a slideshow on the site
+  that follows audio playback.
+* **Votes + comments** with anonymous browser tokens, pre-moderation,
+  honeypot/time/rate-limit spam gates, and hashed IPs.
+* **`enclosure_prefix`** for OP3-style download analytics.
+
+## Requirements
+
+```
+sudo apt install python3 python3-requests ffmpeg python3-mutagen \
+                 libapache2-mod-wsgi-py3
+```
+
+`python3-mutagen` is optional (without it, chapters still work on the site
+and in chapters JSON, just not inside the MP3 files). `mod_wsgi` is only
+needed for votes/comments.
+
+## Install
+
+```
+sudo mkdir -p /opt/spokenpod /etc/spokenpod
+sudo install -d -o YOUR_USER /var/lib/spokenpod /var/www/podcast
+sudo cp spokenpod.py social_api.py /opt/spokenpod/
+sudo cp config.example.ini /etc/spokenpod/config.ini
+sudo nano /etc/spokenpod/config.ini        # title, emails, base_url, salt
+python3 /opt/spokenpod/spokenpod.py selftest
+python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini init
+# cover art: square JPEG, 1400-3000 px -> /var/www/podcast/art/cover.jpg
+python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run
+```
+
+Apache (inside the existing TLS vhost):
+
+```
+sudo apt install libapache2-mod-wsgi-py3
+sudo a2enmod headers expires wsgi
+sudo cp apache-podcast.conf /etc/apache2/conf-available/podcast.conf
+sudo a2enconf podcast && sudo systemctl reload apache2
+```
+
+Votes/comments database (owned by www-data; the pipeline never writes it):
+
+```
+openssl rand -hex 16        # -> paste into [social] salt in config.ini
+sudo install -d -o www-data -g www-data /var/lib/spokenpod/social
+sudo -u www-data python3 /opt/spokenpod/social_api.py \
+     -c /etc/spokenpod/config.ini init
+sudo -u www-data python3 /opt/spokenpod/social_api.py \
+     -c /etc/spokenpod/config.ini selftest
+```
+
+Cron (one box only; see Migration). Refresh every two hours for new uploads,
+and release one archive recording three times per day:
+
+```
+17 */2 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock \
+  /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini refresh \
+  >> /var/lib/spokenpod/cron.out 2>&1
+47 0,8,16 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock \
+  /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run \
+  >> /var/lib/spokenpod/cron.out 2>&1
+```
+
+## How images and chapters work (and their honest limits)
+
+For each episode the pipeline takes the **earliest** upload timestamp of the
+Commons file (re-recordings update the latest version; the first version is
+when the reading happened), asks enwiki for the article revision current at
+that moment, and parses that revision's rendered HTML. Images are kept only
+if they are hosted on Wikimedia Commons (the URL path excludes enwiki's
+local fair-use files by construction), at least `min_px` on their short side
+(kills icons and flags), and within `max_images`. Each is downscaled to
+`image_width` and self-hosted; the first also becomes the square episode art.
+Episode notes link the exact revision permalink ("The article as it stood
+when recorded").
+
+Honest limits:
+
+* **Chapter timing is arbitrary.** Images are spaced evenly across the
+  duration. Nothing short of speech alignment can map article sections to
+  audio positions, so treat it as a slideshow, not a table of contents.
+* **The quality rating is the article's rating today**, from enwiki
+  pageassessments, not its rating when recorded. Many spoken articles are
+  ex-Featured Articles that have since been demoted; the UI labels the badge
+  "current". There is no practical API for historical assessments.
+* If the revision lookup or parse fails, the pipeline falls back to the
+  current article's images, and if imagery fails entirely the episode still
+  publishes (imagery is best-effort by contract).
+* Transparent PNGs get a white canvas in square art but a black background
+  in chapter images (JPEG has no alpha). Cosmetic only.
+* Chapter support varies by app: Apple Podcasts, Overcast, and Pocket Casts
+  show embedded/JSON chapter images; Spotify ignores them (it still shows
+  the per-episode square art).
+
+Storage: roughly 1-2 MB of images per episode on top of ~0.7 MB audio per
+minute; a fully drained archive lands around 30-35 GB.
+
+## The search page
+
+`archive.html` loads `episodes.json` (a few hundred KB for the full catalog)
+plus live vote aggregates, and filters entirely in the browser. The rating
+filter has a "?" bucket for episodes whose article has no assessment or no
+longer exists. Sorting by "highest score" uses up-votes minus down-votes.
+
+## Votes and comments: the design judgment
+
+You delegated the auth decision, so here is what you got and why:
+
+* **No accounts.** Account systems on a home server are a liability (password
+  storage, resets, GDPR-ish obligations) that would exceed the value for a
+  small community. Votes deduplicate per browser via a localStorage token;
+  clearing storage lets someone vote again. **This is honor-system scoring.**
+  If a number someone can inflate with a shell loop would bother you, leave
+  votes off. Rate limits blunt drive-by flooding, nothing more.
+* **Comments are pre-moderated by default.** Nothing appears until you run
+  `sudo -u www-data python3 social_api.py -c /etc/spokenpod/config.ini
+  pending` / `approve ID`. Spam gates: a hidden honeypot field (bots that
+  fill it get a fake success and nothing is stored), a minimum 4-second form
+  age, per-IP-hash hourly rate limits, no links in comments, 40/2000 char
+  caps. Comment bodies are stored raw and rendered with `textContent`, never
+  `innerHTML`, so markup is inert.
+* **Privacy**: raw IPs are never stored, only `sha256(salt + ip)` truncated,
+  enough to rate-limit and bulk-delete a spammer.
+* Blunt recommendation: keep votes on from day one, and consider leaving
+  comments off (`[social] enabled = false` hides both; or just never approve)
+  until the show has an audience. Pre-moderation of spam for zero readers is
+  pure cost. Flip `moderation = post` only after you trust the traffic.
+
+CLI: `pending`, `approve ID..`, `reject ID..`, `delete ID..`,
+`comments PID`, `stats`, `selftest`.
+
+## Before submitting to Apple/Spotify
+
+1. **Register a domain you own first.** The feed URL you submit is the show's
+   permanent identity. `latrian.dyndns.org` works technically, but it bakes a
+   third party into that identity, exactly the FeedBurner mistake with a
+   different logo. With your own domain, every future server move is a DNS
+   edit and nothing else. Optionally put Cloudflare's free tier in front:
+   hides the home IP, absorbs feed polling.
+2. Cover art at `art/cover.jpg` (square, 1400-3000 px), `owner_email`
+   reachable.
+3. Validate: https://podba.se/validate/ or https://castfeedvalidator.com
+4. Submit the feed URL to Apple Podcasts Connect and Spotify for Creators;
+   everything else (Overcast, Pocket Casts, etc.) syndicates from Apple's
+   directory. Optionally add to podcastindex.org.
+5. For download stats, sign up at op3.dev and set
+   `enclosure_prefix = https://op3.dev/e/`, then `rebuild`.
+
+## Migrating to a VPS later (DigitalOcean etc.)
+
+Designed for. State lives in exactly two directories plus one config file.
+
+**Path A, same URL (own domain, or repoint the DynDNS record): zero
+subscriber impact.**
+
+1. Provision a droplet (Debian/Ubuntu). The $6 tier has 25 GB disk, which
+   gets tight as the archive drains; take the 50 GB tier or attach block
+   storage.
+2. `apt install python3-requests ffmpeg python3-mutagen
+   libapache2-mod-wsgi-py3 apache2 certbot python3-certbot-apache`
+3. `rsync -a /var/lib/spokenpod/ /var/www/podcast/ /etc/spokenpod/` over,
+   plus `/opt/spokenpod` (or git pull), plus `apache-podcast.conf`.
+4. Point the domain's A record at the droplet, `certbot` for the same
+   hostname, install the cron line there, **delete the cron on latrian**
+   (single-writer rule: two crons fork the catalog).
+5. Done. Feed URL unchanged, apps never notice. Total: a couple of hours,
+   mostly rsync.
+
+**Path B, changed URL** (only if you skipped the domain): set `[migration]
+new_feed_url` on the new host and rebuild (adds `itunes:new-feed-url`), keep
+301 redirects on the old host (template in apache-podcast.conf) for 6+
+months, and update the feed URL in Apple Podcasts Connect and Spotify for
+Creators. GUIDs are stable (`spokenpod-commons-<pageid>`), so no app
+re-downloads or duplicates episodes.
+
+Do not use FeedBurner for any of this; it has been in maintenance-only
+zombie state since 2021 and adds a dependency you cannot control.
+
+## Operations
+
+* `status` shows catalog counts, today's quota usage, the next five drip
+  picks, and exhausted-retry errors.
+* `refresh` scans Commons, immediately publishes new uploads, and re-renders
+  outputs without advancing the archive drip.
+* `run` does everything `refresh` does and publishes at most
+  `archive_per_run` archive recordings without exceeding `drip_per_day`.
+* `rebuild` re-renders chapters JSON, feed, site, and episodes.json from the
+  database without touching the network.
+* Logs: `/var/lib/spokenpod/spokenpod.log` (rotating). Lock file prevents
+  overlapping runs; cron's `flock` is belt and braces.
+* Idempotent quota: repeated `run` calls never exceed `drip_per_day`, and each
+  invocation is capped by `archive_per_run`.
+* Feed/site are pure functions of the database; `selftest` (13 checks)
+  verifies this plus injection-safety, drip math, transcode, image ops,
+  extractor behavior, and chapters. Run it after any edit.
+
+## Known rough edges
+
+* Reader attribution comes from Commons metadata (Artist/uploader); a
+  minority of files credit "a Wikipedia volunteer".
+* Multi-part recordings (Part 1/Part 2) publish as separate episodes as they
+  surface in the drip, not adjacent.
+* `itunes:duration` and enclosure length are exact, but apps showing chapter
+  titles will show caption text truncated to 80 chars.
+* Vote totals are honest-effort, not tamper-proof (see above).
+* The archive search links titles to the current article (the index page
+  only carries the latest 50 players); use the MP3 link for direct audio.

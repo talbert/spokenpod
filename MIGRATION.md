@@ -27,9 +27,10 @@ event into layer-1 forever. That is the cheapest insurance in the project
   Podcasting 2.0 spec and never re-derived, even if the URL changes)
 - Episode GUIDs: `spokenpod-commons-<Commons pageid>` (stable forever;
   apps never re-download or duplicate across any migration)
-- Cron: 00:17 America/Denver on latrian, as talbert. NOTE: the daily quota
-  is counted per UTC day, the cron fires on local time. Fine in steady
-  state; only misaligns if an episode publishes at an odd hour manually.
+- Cron: `refresh` every two hours at :17 for new uploads; archive `run` at
+  00:47, 08:47, and 16:47 America/Denver, as talbert. The archive quota is
+  counted per UTC day; all three local slots fall within one UTC day in both
+  MST and MDT. Current policy is three archive episodes/day, one/run.
 - Directories: NOT YET SUBMITTED. When submitted, record here the exact
   URL given to Apple Podcasts Connect and Spotify for Creators. That URL
   becomes the thing layers 1 and 2 protect.
@@ -114,16 +115,17 @@ babysitting and dashboard edits.
 
 ## Deltas applied on latrian during initial deploy
 
-All of these are folded into the master bundle
-(spokenpod-v2-latrian.tar.gz); latrian's git log in /opt/spokenpod is the
-source of truth for what the production box runs.
+All of these are tracked in latrian's Git repository at `/opt/spokenpod`,
+which is the source of truth for what the production box runs. The recovery
+bundle must be regenerated after every committed production change.
 
 - World-readable outputs: chmod 0644 in atomic_write_bytes (mkstemp
   creates 0600) plus os.umask(0o022) in main().
 - Apache: `AliasMatch ^/podcast(?!/api)(.*)$` instead of plain Alias,
   because mod_alias outranks mod_wsgi and was shadowing /podcast/api.
-- CLI accepts -c/--config before or after the subcommand; cron uses
-  `-c ... run` order.
+- CLI requires `-c/--config` before the subcommand; cron uses that order.
+- `refresh` publishes new Commons uploads without advancing the archive;
+  three spaced `run` jobs publish up to one archive item each.
 - /opt/spokenpod owned by talbert (bytecode cache, sudo-less commits).
 - podcast:guid pinning (layer 3 above).
 - Masthead pluralization ("1 episode").

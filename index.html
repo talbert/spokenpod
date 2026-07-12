@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- latrian-landing v1 : deploy-latrian.sh backs up any previous index.html
+     before installing this file, and only replaces files carrying this
+     marker without a backup. Edit labels/captions freely. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>latrian</title>
+<style>
+:root{--ink:#1b1b1f;--paper:#fffdfa;--muted:#6b6b74;--accent:#8a2015;
+--rule:#e6e3dc;--wash:#f6f4ef;
+--serif:"Linux Libertine O","Linux Libertine",Georgia,"Times New Roman",serif;
+--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);
+font:18px/1.6 var(--serif);min-height:100vh;display:grid;place-items:center}
+main{max-width:34rem;width:100%;padding:2rem 1.25rem}
+h1{font-size:2.2rem;margin:0 0 .25rem;border-bottom:4px double var(--rule);
+padding-bottom:.75rem}
+p.sub{color:var(--muted);font-style:italic;margin:.5rem 0 2rem}
+a.card{display:block;border:1px solid var(--rule);background:var(--wash);
+padding:1rem 1.2rem;margin:0 0 1rem;text-decoration:none;color:var(--ink)}
+a.card:hover{border-color:var(--accent)}
+a.card b{display:block;font-size:1.2rem;color:var(--accent)}
+a.card span{color:var(--muted);font-size:.92rem}
+a.card code{font-family:var(--mono);font-size:.75rem;color:var(--muted)}
+footer{margin-top:2rem;color:var(--muted);font-size:.8rem;
+font-family:var(--mono)}
+</style>
+</head>
+<body>
+<main>
+<h1>latrian</h1>
+<p class="sub">a small server in a quiet room</p>
+
+<a class="card" href="/podcast/">
+  <b>Spoken Wikipedia</b>
+  <span>Wikipedia articles read aloud by their volunteers, one a day.
+  Feed, archive &amp; search.</span>
+  <code>/podcast/</code>
+</a>
+
+<a class="card" href="/p70d/">
+  <b>p70d</b>
+  <span><!-- edit this caption --></span>
+  <code>/p70d/</code>
+</a>
+
+<footer>&#167;</footer>
+</main>
+</body>
+</html>
