@@ -128,14 +128,17 @@ fi
 
 say "8/8 cron (runs as $PIPELINE_USER, one box only, ever)"
 CRON_REFRESH='17 */2 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini refresh >> /var/lib/spokenpod/cron.out 2>&1'
-CRON_ARCHIVE='47 0,8,16 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run >> /var/lib/spokenpod/cron.out 2>&1'
+CRON_ARCHIVE='47 15 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run >> /var/lib/spokenpod/cron.out 2>&1'
 TMP_CRON="$(mktemp)"
 crontab -u "$PIPELINE_USER" -l 2>/dev/null \
-    | sed '\|/opt/spokenpod/spokenpod.py|d' > "$TMP_CRON" || true
-printf '%s\n%s\n' "$CRON_REFRESH" "$CRON_ARCHIVE" >> "$TMP_CRON"
+    | sed -e '/# BEGIN spokenpod/,/# END spokenpod/d' \
+          -e '\|/opt/spokenpod/spokenpod.py|d' > "$TMP_CRON" || true
+printf '%s\n%s\n%s\n%s\n%s\n%s\n' '# BEGIN spokenpod' \
+    'CRON_TZ=UTC' 'TZ=UTC' "$CRON_REFRESH" "$CRON_ARCHIVE" \
+    '# END spokenpod' >> "$TMP_CRON"
 crontab -u "$PIPELINE_USER" "$TMP_CRON"
 rm -f "$TMP_CRON"
-echo "ok: two-hour new-upload refresh + three daily archive runs installed"
+echo "ok: UTC two-hour new-upload refresh + daily three-episode batch installed"
 
 cat <<EOF
 

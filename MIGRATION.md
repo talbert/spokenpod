@@ -27,10 +27,11 @@ event into layer-1 forever. That is the cheapest insurance in the project
   Podcasting 2.0 spec and never re-derived, even if the URL changes)
 - Episode GUIDs: `spokenpod-commons-<Commons pageid>` (stable forever;
   apps never re-download or duplicate across any migration)
-- Cron: `refresh` every two hours at :17 for new uploads; archive `run` at
-  00:47, 08:47, and 16:47 America/Denver, as talbert. The archive quota is
-  counted per UTC day; all three local slots fall within one UTC day in both
-  MST and MDT. Current policy is three archive episodes/day, one/run.
+- Time basis: UTC throughout. `CRON_TZ=UTC` fixes the schedule independently
+  of the host's local timezone; the database, quota ledger, status output, feed
+  dates, and file logs also use UTC.
+- Cron: `refresh` every two hours at :17 for new uploads; one archive `run` at
+  15:47 UTC. Current policy is one batch of three archive episodes/day.
 - Directories: NOT YET SUBMITTED. When submitted, record here the exact
   URL given to Apple Podcasts Connect and Spotify for Creators. That URL
   becomes the thing layers 1 and 2 protect.
@@ -98,10 +99,11 @@ babysitting and dashboard edits.
 
 ## Front-of-house verdicts (settled 2026-07-12, reasons recorded)
 
-- FeedBurner: maintenance-mode zombie since 2021. Useful once as a
-  read-only mirror for debugging; NEVER the subscribe or submission URL.
-  It does not proxy enclosures (verified: mirrored feed carries origin
-  MP3 URLs), so it shields only feed polls, which are trivial anyway.
+- FeedBurner: NEVER the subscribe or submission URL. Google kept core feed
+  management after reducing the product in 2021, but source feeds are capped
+  at 1 MB. This archive will exceed that well before all 2,660 episodes publish.
+  It also does not host audio (verified: the mirror carries Latrian enclosure
+  URLs), so an origin outage still breaks playback.
 - Feed-poll load reality: Apple/Spotify/Overcast/Pocket Casts crawl
   centrally, once each, not per subscriber. Only bare RSS apps poll
   per device. feed.xml is a few KB behind a 15-minute cache header;
@@ -125,7 +127,7 @@ bundle must be regenerated after every committed production change.
   because mod_alias outranks mod_wsgi and was shadowing /podcast/api.
 - CLI requires `-c/--config` before the subcommand; cron uses that order.
 - `refresh` publishes new Commons uploads without advancing the archive;
-  three spaced `run` jobs publish up to one archive item each.
+  one UTC `run` publishes the daily batch of three archive items.
 - /opt/spokenpod owned by talbert (bytecode cache, sudo-less commits).
 - podcast:guid pinning (layer 3 above).
 - Masthead pluralization ("1 episode").

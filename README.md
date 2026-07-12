@@ -9,9 +9,9 @@ optional community votes and comments. Built for a Debian 11-era box
 Two programs, no framework:
 
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
-  genuinely new uploads promptly. Three scheduled `run` jobs also release the
-  archive gradually, respecting `drip_per_day` and `archive_per_run`. Single
-  file, stdlib + `requests`, state in one SQLite database.
+  genuinely new uploads promptly. One daily `run` releases three archive
+  recordings as a batch, respecting `drip_per_day` and `archive_per_run`.
+  Single file, stdlib + `requests`, state in one SQLite database.
 * `social_api.py`, a small WSGI app for votes and comments. Optional: the
   site hides those widgets automatically when the API is absent.
 
@@ -80,14 +80,16 @@ sudo -u www-data python3 /opt/spokenpod/social_api.py \
      -c /etc/spokenpod/config.ini selftest
 ```
 
-Cron (one box only; see Migration). Refresh every two hours for new uploads,
-and release one archive recording three times per day:
+Cron (one box only; see Migration). Both the schedule and daily quota use UTC.
+Refresh every two hours for new uploads, and release the archive as one batch:
 
 ```
+CRON_TZ=UTC
+TZ=UTC
 17 */2 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock \
   /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini refresh \
   >> /var/lib/spokenpod/cron.out 2>&1
-47 0,8,16 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock \
+47 15 * * * /usr/bin/flock -n /var/lib/spokenpod/cron.lock \
   /usr/bin/python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run \
   >> /var/lib/spokenpod/cron.out 2>&1
 ```
@@ -204,8 +206,10 @@ months, and update the feed URL in Apple Podcasts Connect and Spotify for
 Creators. GUIDs are stable (`spokenpod-commons-<pageid>`), so no app
 re-downloads or duplicates episodes.
 
-Do not use FeedBurner for any of this; it has been in maintenance-only
-zombie state since 2021 and adds a dependency you cannot control.
+Do not use FeedBurner as the canonical URL. Google retained core feed
+management after its 2021 reduction, but FeedBurner rejects source feeds over
+1 MB and does not host podcast media. This unbounded 2,660-episode archive will
+outgrow that feed limit, while every MP3 request still reaches the origin.
 
 ## Operations
 

@@ -96,7 +96,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -1875,7 +1875,9 @@ def setup_logging(cfg: Optional[Config], verbose: bool) -> None:
         os.makedirs(cfg.data_dir, exist_ok=True)
         fileh = RotatingFileHandler(cfg.log_path, maxBytes=1_000_000, backupCount=3)
         fileh.setLevel(logging.INFO)
-        fileh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(message)s")
+        formatter.converter = time.gmtime
+        fileh.setFormatter(formatter)
         log.addHandler(fileh)
 
 
