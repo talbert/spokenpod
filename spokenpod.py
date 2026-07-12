@@ -1,0 +1,2399 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+spokenpod 2.0 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
+with search, per-episode article imagery, and optional community votes/comments.
+
+Runs on Debian 11-era Python (3.9+). Dependencies: python3-requests, ffmpeg;
+optional: python3-mutagen (embeds chapter images in MP3s).
+
+Pipeline (one `run`):
+    scan      full category scan on Commons -> upsert catalog rows (SQLite)
+    select    all pending genuinely-new uploads + up to `drip_per_day` archive items
+    enrich    imageinfo (url/sha1/license/reader/first-upload) + globalusage ->
+              article; enwiki extract + quality assessment; the article revision
+              current when the recording was first uploaded; that revision's
+              images (Commons-hosted only), resized and self-hosted
+    fetch     download original from upload.wikimedia.org, verify SHA-1
+    transcode ffmpeg -> normalized mono MP3; ID3 chapters with images (mutagen)
+    publish   mark published; feed/site/chapters are pure functions of the DB
+    render    chapters/*.json + feed.xml + index.html + archive.html (search)
+              + episodes.json (atomic writes)
+
+Companion: social_api.py (WSGI, mod_wsgi) serves votes + comments; the site
+degrades gracefully when it is absent.
+
+Design contracts (HDZ):
+  * Episode status is one of {discovered, published, error, gone}; `published`
+    implies mp3_file/mp3_bytes/duration_s are set and the file exists on disk.
+  * A daily run is idempotent: the archive drip counts rows already published
+    today (UTC), so re-running tops up to the quota instead of exceeding it.
+  * feed.xml, chapters JSON, episodes.json, and the HTML pages derive only
+    from database state; a rebuild yields byte-identical output.
+  * `assert` is never load-bearing (stripped under -O); require()/ensure()
+    always execute.
+  * Image enrichment is best-effort: its failure never blocks an episode.
+
+Security notes (CSS):
+  * CWE-78: every subprocess call uses argument lists, never shell=True.
+  * CWE-22: local names are `<pageid>-<slug>` where slug is [a-z0-9-] only.
+  * CWE-918: media downloads are refused unless the host is
+    upload.wikimedia.org; APIs pinned to commons/en.wikipedia.org.
+  * CWE-79/91: RSS/JSON built by construction (ElementTree, json.dumps);
+    HTML escapes every interpolated value; site JS renders user content with
+    textContent, never innerHTML.
+  * Only images hosted on Wikimedia Commons (free licenses) are used; files
+    served from enwiki's local (fair-use) store are excluded by URL path.
+
+Efficiency notes (KGF):
+  * Full category scan is ~6 API requests. Everything expensive (enrichment,
+    page parse, image + audio downloads, transcodes) is O(episodes published
+    today), not O(catalog).
+  * Search is client-side over one cached episodes.json (~2.6k rows), so the
+    server stays static files + one tiny WSGI app.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import hashlib
+import html
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from html.parser import HTMLParser
+from logging.handlers import RotatingFileHandler
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote, unquote, urlparse
+
+try:
+    import requests
+except ImportError:  # pragma: no cover
+    sys.stderr.write("spokenpod: python3-requests is required (apt install python3-requests)\n")
+    raise
+
+try:
+    from mutagen.id3 import (APIC, CHAP, CTOC, ID3, TIT2, CTOCFlags,
+                             ID3NoHeaderError)
+    HAVE_MUTAGEN = True
+except ImportError:
+    HAVE_MUTAGEN = False
+
+VERSION = "2.0.0"
+USER_AGENT_PRODUCT = "spokenpod"
+
+ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
+ALLOWED_DOWNLOAD_HOSTS = {"upload.wikimedia.org"}
+
+ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
+ATOM_NS = "http://www.w3.org/2005/Atom"
+PODCAST_NS = "https://podcastindex.org/namespace/1.0"
+PODCAST_GUID_NS = uuid.UUID("ead4c236-bf58-58c6-a2c6-a6b28d128cb6")
+
+ET.register_namespace("itunes", ITUNES_NS)
+ET.register_namespace("atom", ATOM_NS)
+ET.register_namespace("podcast", PODCAST_NS)
+
+ST_DISCOVERED = "discovered"
+ST_PUBLISHED = "published"
+ST_ERROR = "error"
+ST_GONE = "gone"
+
+# Wikipedia content-assessment scale, best first. FL is the featured-list
+# analogue of FA; A sits between FA and GA per WP:ASSESS.
+CLASS_RANK = {"FA": 8, "FL": 7, "A": 6, "GA": 5, "B": 4, "C": 3,
+              "START": 2, "STUB": 1, "LIST": 1}
+
+log = logging.getLogger("spokenpod")
+
+
+# --------------------------------------------------------------------------
+# Contracts and small utilities
+# --------------------------------------------------------------------------
+
+class ContractViolation(RuntimeError):
+    """A require()/ensure() check failed. Always a bug or corrupted state."""
+
+
+class EpisodeError(RuntimeError):
+    """A per-episode failure: recorded, retried on later runs, never fatal."""
+
+
+class FatalError(RuntimeError):
+    """Configuration/environment failure: abort the whole run."""
+
+
+def require(cond: bool, msg: str) -> None:
+    """Precondition. Unlike `assert`, survives python -O."""
+    if not cond:
+        raise ContractViolation("precondition failed: " + msg)
+
+
+def ensure(cond: bool, msg: str) -> None:
+    """Postcondition. Unlike `assert`, survives python -O."""
+    if not cond:
+        raise ContractViolation("postcondition failed: " + msg)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime) -> str:
+    require(dt.tzinfo is not None, "iso() needs an aware datetime")
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso(s: str) -> datetime:
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def rfc2822(dt: datetime) -> str:
+    return format_datetime(dt.astimezone(timezone.utc), usegmt=True)
+
+
+def hms(seconds: float) -> str:
+    require(seconds >= 0, "duration must be non-negative")
+    s = int(round(seconds))
+    return "{:d}:{:02d}:{:02d}".format(s // 3600, (s % 3600) // 60, s % 60)
+
+
+_SLUG_KEEP = re.compile(r"[^a-z0-9]+")
+
+
+def slugify(text: str, max_len: int = 60) -> str:
+    """ASCII projection safe for filenames/URLs. Never empty, never contains
+    path separators or dots (CWE-22: traversal-proof by construction)."""
+    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    slug = _SLUG_KEEP.sub("-", ascii_text.lower()).strip("-")
+    slug = slug[:max_len].strip("-")
+    result = slug or "episode"
+    ensure(re.fullmatch(r"[a-z0-9-]+", result) is not None, "slug is filename-safe")
+    return result
+
+
+_TAG_RE = re.compile(r"<[^>]*>")
+
+
+def strip_html(text: str, max_len: int = 300) -> str:
+    """Commons extmetadata (e.g. Artist) is HTML; reduce to plain text."""
+    plain = html.unescape(_TAG_RE.sub(" ", text or ""))
+    plain = re.sub(r"\s+", " ", plain).strip()
+    return plain[:max_len].strip()
+
+
+def truncate(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:.")
+    return cut + "…"
+
+
+def fallback_title(commons_title: str) -> str:
+    """Best-effort human title from a Commons file name like
+    'File:En-Elizabeth Needham-article.oga'."""
+    name = re.sub(r"^File:", "", commons_title)
+    name = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name)
+    name = re.sub(r"^En[-_ ]", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"[-_ ]article$", "", name, flags=re.IGNORECASE)
+    name = name.replace("_", " ")
+    name = re.sub(r"\s+", " ", name).strip()
+    return name or commons_title
+
+
+def best_class(assessments: Optional[Dict[str, Any]]) -> str:
+    """Highest content-assessment class across WikiProjects (current rating,
+    not the rating at recording time -- surfaced as such in the UI)."""
+    best, best_rank = "", 0
+    for proj in (assessments or {}).values():
+        cls = (proj.get("class") or "").strip()
+        rank = CLASS_RANK.get(cls.upper(), 0)
+        if rank > best_rank:
+            best_rank, best = rank, cls
+    return best
+
+
+def atomic_write_bytes(path: str, data: bytes) -> None:
+    """Crash-safe replace: readers never observe a partial file."""
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".spokenpod-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    ensure(os.path.isfile(path), "atomic write produced " + path)
+
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+class Config:
+    """Loads and validates config.ini. All problems are reported at once."""
+
+    def __init__(self, path: str):
+        cp = configparser.ConfigParser(interpolation=None)
+        if not cp.read(path, encoding="utf-8"):
+            raise FatalError("cannot read config file: " + path)
+        problems: List[str] = []
+
+        def get(section: str, key: str, default: Optional[str] = None, req: bool = False) -> str:
+            val = cp.get(section, key, fallback=default)
+            val = val.strip() if isinstance(val, str) else val
+            if req and not val:
+                problems.append("[%s] %s is required" % (section, key))
+                return ""
+            return val or ""
+
+        def getint(section: str, key: str, default: int, lo: int, hi: int) -> int:
+            try:
+                val = cp.getint(section, key, fallback=default)
+            except ValueError:
+                problems.append("[%s] %s must be an integer" % (section, key))
+                return default
+            if not (lo <= val <= hi):
+                problems.append("[%s] %s must be between %d and %d" % (section, key, lo, hi))
+            return val
+
+        def getbool(section: str, key: str, default: bool) -> bool:
+            try:
+                return cp.getboolean(section, key, fallback=default)
+            except ValueError:
+                problems.append("[%s] %s must be true/false" % (section, key))
+                return default
+
+        # [show]
+        self.title = get("show", "title", req=True)
+        self.subtitle = get("show", "subtitle", "")
+        self.description = get("show", "description", req=True)
+        self.author = get("show", "author", req=True)
+        self.owner_name = get("show", "owner_name", self.author)
+        self.owner_email = get("show", "owner_email", req=True)
+        self.language = get("show", "language", "en")
+        self.category = get("show", "category", "Society & Culture")
+        self.subcategory = get("show", "subcategory", "")
+        self.explicit = getbool("show", "explicit", False)
+        self.base_url = get("show", "base_url", req=True).rstrip("/")
+        self.artwork_file = get("show", "artwork_file", "art/cover.jpg").lstrip("/")
+        self.disclaimer = getbool("show", "disclaimer", True)
+        self.episode_images = getbool("show", "episode_images", True)
+        # Analytics prefix prepended to enclosure URLs (e.g. OP3:
+        # "https://op3.dev/e/"). Empty disables.
+        self.enclosure_prefix = get("show", "enclosure_prefix", "")
+
+        # [source]
+        cats = [c.strip() for c in get("source", "categories",
+                                       "Category:Spoken English Wikipedia").splitlines() if c.strip()]
+        self.categories = cats
+        self.contact = get("source", "contact", req=True)
+        self.commons_api = get("source", "commons_api", "https://commons.wikimedia.org/w/api.php")
+        self.enwiki_api = get("source", "enwiki_api", "https://en.wikipedia.org/w/api.php")
+
+        # [pipeline]
+        self.drip_per_day = getint("pipeline", "drip_per_day", 1, 0, 100)
+        self.bitrate_kbps = getint("pipeline", "bitrate_kbps", 96, 32, 320)
+        self.mono = getbool("pipeline", "mono", True)
+        self.loudnorm = getbool("pipeline", "loudnorm", True)
+        self.max_download_mb = getint("pipeline", "max_download_mb", 600, 1, 5000)
+        self.max_attempts = getint("pipeline", "max_attempts", 3, 1, 20)
+        self.ffmpeg_timeout = getint("pipeline", "ffmpeg_timeout", 1800, 60, 21600)
+        self.feed_max_items = getint("pipeline", "feed_max_items", 0, 0, 100000)
+        self.keep_originals = getbool("pipeline", "keep_originals", False)
+        self.epoch_override = get("pipeline", "epoch", "")
+
+        # [images] -- article imagery from the recorded revision
+        self.img_enabled = getbool("images", "enabled", True)
+        self.img_max = getint("images", "max_images", 12, 0, 40)
+        self.img_width = getint("images", "image_width", 800, 200, 2000)
+        self.img_art_size = getint("images", "art_size", 1400, 600, 3000)
+        self.img_min_px = getint("images", "min_px", 100, 20, 1000)
+        self.embed_id3 = getbool("images", "embed_id3_chapters", True)
+
+        # [social] -- votes + comments (served by social_api.py; parsed
+        # leniently here because the pipeline only needs to know whether to
+        # render the widgets. social_api.py validates its own needs strictly.)
+        self.social_enabled = getbool("social", "enabled", True)
+        self.social_api_base = get("social", "api_base", "api").strip("/")
+        self.social_moderation = get("social", "moderation", "pre").lower()
+        self.social_db = get("social", "db_file", "")
+        if self.social_moderation not in ("pre", "post"):
+            problems.append("[social] moderation must be 'pre' or 'post'")
+
+        # [paths]
+        self.data_dir = get("paths", "data_dir", req=True)
+        self.web_dir = get("paths", "web_dir", req=True)
+
+        # [migration]
+        self.new_feed_url = get("migration", "new_feed_url", "")
+
+        # Cross-field validation
+        if self.base_url and not self.base_url.startswith("https://"):
+            problems.append("[show] base_url must start with https:// "
+                            "(Apple/Spotify require TLS)")
+        if self.enclosure_prefix and not self.enclosure_prefix.startswith("https://"):
+            problems.append("[show] enclosure_prefix must start with https://")
+        if self.owner_email and "@" not in self.owner_email:
+            problems.append("[show] owner_email does not look like an email address")
+        if not self.categories:
+            problems.append("[source] categories must list at least one Commons category")
+        for d in (self.data_dir, self.web_dir):
+            if d and not os.path.isabs(d):
+                problems.append("path is not absolute: " + d)
+        if self.epoch_override:
+            try:
+                parse_iso(self.epoch_override)
+            except ValueError:
+                problems.append("[pipeline] epoch must be ISO 8601 (e.g. 2026-07-03T00:00:00+00:00)")
+        if self.new_feed_url and not self.new_feed_url.startswith("https://"):
+            problems.append("[migration] new_feed_url must start with https://")
+
+        if problems:
+            raise FatalError("config problems:\n  - " + "\n  - ".join(problems))
+
+        self.feed_url = self.base_url + "/feed.xml"
+        self.site_url = self.base_url + "/"
+        self.audio_dir = os.path.join(self.web_dir, "audio")
+        self.chapters_dir = os.path.join(self.web_dir, "chapters")
+        self.chapters_img_dir = os.path.join(self.web_dir, "chapters", "img")
+        self.ep_art_dir = os.path.join(self.web_dir, "art", "episodes")
+        self.tmp_dir = os.path.join(self.data_dir, "tmp")
+        self.originals_dir = os.path.join(self.data_dir, "originals")
+        self.db_path = os.path.join(self.data_dir, "spokenpod.db")
+        self.log_path = os.path.join(self.data_dir, "spokenpod.log")
+        self.lock_path = os.path.join(self.data_dir, ".lock")
+        if not self.social_db:
+            self.social_db = os.path.join(self.data_dir, "social", "interactions.db")
+
+    def ensure_dirs(self) -> None:
+        for d in (self.data_dir, self.tmp_dir, self.web_dir, self.audio_dir,
+                  self.chapters_dir, self.chapters_img_dir, self.ep_art_dir,
+                  os.path.join(self.web_dir, os.path.dirname(self.artwork_file) or ".")):
+            os.makedirs(d, exist_ok=True)
+        if self.keep_originals:
+            os.makedirs(self.originals_dir, exist_ok=True)
+
+
+# --------------------------------------------------------------------------
+# Database
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS episodes (
+    pageid          INTEGER PRIMARY KEY,    -- Commons page id (stable, integer)
+    commons_title   TEXT    NOT NULL,       -- e.g. 'File:En-Foo-article.ogg'
+    cm_timestamp    TEXT,                   -- when the file joined the category
+    is_new_upload   INTEGER NOT NULL DEFAULT 0,
+    drip_rank       REAL    NOT NULL,       -- stable random order for the drip
+    status          TEXT    NOT NULL DEFAULT 'discovered',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    -- enrichment
+    file_url        TEXT, desc_url TEXT, sha1 TEXT, byte_size INTEGER, mime TEXT,
+    upload_ts       TEXT,                   -- latest version's upload time
+    first_upload_ts TEXT,                   -- original recording upload time
+    uploader        TEXT, artist TEXT,
+    license_name    TEXT, license_url TEXT,
+    article_title   TEXT, article_url TEXT, summary TEXT,
+    article_class   TEXT,                   -- current assessment (FA/GA/B/...)
+    rev_id          INTEGER,                -- article revision when recorded
+    rev_ts          TEXT, rev_url TEXT,
+    images_json     TEXT,                   -- [{file,page,img,cap}, ...]
+    has_art         INTEGER NOT NULL DEFAULT 0,
+    episode_title   TEXT,
+    -- output
+    mp3_file        TEXT, mp3_bytes INTEGER, duration_s REAL,
+    published_at    TEXT,
+    created_at      TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes(status);
+CREATE INDEX IF NOT EXISTS idx_episodes_pub    ON episodes(published_at);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+"""
+
+
+def db_connect(cfg: Config) -> sqlite3.Connection:
+    conn = sqlite3.connect(cfg.db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def meta_get(conn: sqlite3.Connection, key: str) -> Optional[str]:
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+    return row["v"] if row else None
+
+
+def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    with conn:
+        conn.execute("INSERT INTO meta(k,v) VALUES(?,?) "
+                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, value))
+
+
+def get_epoch(cfg: Config, conn: sqlite3.Connection) -> datetime:
+    """Files whose category timestamp postdates the epoch count as genuinely
+    new uploads (published promptly); everything else is archive backlog."""
+    if cfg.epoch_override:
+        return parse_iso(cfg.epoch_override)
+    stored = meta_get(conn, "epoch")
+    if stored:
+        return parse_iso(stored)
+    now = utcnow()
+    meta_set(conn, "epoch", iso(now))
+    log.info("first scan: epoch set to %s (current catalog treated as archive)", iso(now))
+    return now
+
+
+# --------------------------------------------------------------------------
+# Wikimedia API client
+# --------------------------------------------------------------------------
+
+def build_session(cfg: Config) -> requests.Session:
+    s = requests.Session()
+    # Wikimedia API etiquette: descriptive UA with a contact address.
+    s.headers["User-Agent"] = "%s/%s (%s) python-requests/%s" % (
+        USER_AGENT_PRODUCT, VERSION, cfg.contact, requests.__version__)
+    return s
+
+
+def api_get(session: requests.Session, endpoint: str, params: Dict[str, Any],
+            max_tries: int = 5) -> Dict[str, Any]:
+    host = urlparse(endpoint).hostname or ""
+    require(host in ALLOWED_API_HOSTS, "API host not allowlisted: " + host)
+    p = dict(params)
+    p.setdefault("format", "json")
+    p.setdefault("formatversion", "2")
+    p.setdefault("maxlag", "5")  # back off when the cluster is lagged
+    last = "no attempts made"
+    for attempt in range(1, max_tries + 1):
+        try:
+            r = session.get(endpoint, params=p, timeout=(10, 60))
+        except requests.RequestException as exc:
+            last = "network error: %s" % exc
+            time.sleep(2 * attempt)
+            continue
+        if r.status_code in (429, 503):
+            wait = int(r.headers.get("Retry-After", 2 * attempt) or 2 * attempt)
+            last = "HTTP %d" % r.status_code
+            time.sleep(min(wait, 60))
+            continue
+        if r.status_code != 200:
+            raise EpisodeError("API HTTP %d from %s" % (r.status_code, endpoint))
+        data = r.json()
+        err = data.get("error")
+        if err:
+            if err.get("code") == "maxlag":
+                last = "maxlag"
+                time.sleep(3 * attempt)
+                continue
+            raise EpisodeError("API error %s: %s" % (err.get("code"), err.get("info")))
+        time.sleep(0.3)  # politeness between calls
+        return data
+    raise EpisodeError("API retries exhausted (%s): %s" % (last, endpoint))
+
+
+# --------------------------------------------------------------------------
+# Stage 1: scan
+# --------------------------------------------------------------------------
+
+def scan_categories(cfg: Config, session: requests.Session,
+                    conn: sqlite3.Connection) -> Tuple[int, int]:
+    """Full scan of every configured category. Invariant afterwards: the set of
+    non-gone rows equals the current category membership (plus anything already
+    published, which we keep serving even if the source vanishes)."""
+    epoch = get_epoch(cfg, conn)
+    now_iso = iso(utcnow())
+    seen: List[Tuple[int]] = []
+    new_rows = 0
+
+    for cat in cfg.categories:
+        cont: Dict[str, str] = {}
+        while True:
+            params = {"action": "query", "list": "categorymembers", "cmtitle": cat,
+                      "cmtype": "file", "cmprop": "ids|title|timestamp", "cmlimit": "500"}
+            params.update(cont)
+            data = api_get(session, cfg.commons_api, params)
+            members = data.get("query", {}).get("categorymembers", [])
+            for m in members:
+                pid = int(m["pageid"])
+                title = m["title"]
+                ts = m.get("timestamp", "")
+                seen.append((pid,))
+                row = conn.execute("SELECT commons_title, status FROM episodes WHERE pageid=?",
+                                   (pid,)).fetchone()
+                if row is None:
+                    is_new = 1 if (ts and parse_iso(ts) > epoch) else 0
+                    with conn:
+                        conn.execute(
+                            "INSERT INTO episodes (pageid, commons_title, cm_timestamp,"
+                            " is_new_upload, drip_rank, status, created_at, updated_at)"
+                            " VALUES (?,?,?,?,?,?,?,?)",
+                            (pid, title, ts, is_new, random.random(),
+                             ST_DISCOVERED, now_iso, now_iso))
+                    new_rows += 1
+                    log.info("discovered %s%s", title, " [new upload]" if is_new else "")
+                else:
+                    updates = []
+                    args: List[Any] = []
+                    if row["commons_title"] != title:  # file was renamed on Commons
+                        updates.append("commons_title=?")
+                        args.append(title)
+                    if row["status"] == ST_GONE:       # came back into the category
+                        updates.append("status=?")
+                        args.append(ST_DISCOVERED)
+                    if updates:
+                        args += [now_iso, pid]
+                        with conn:
+                            conn.execute("UPDATE episodes SET " + ", ".join(updates) +
+                                         ", updated_at=? WHERE pageid=?", args)
+            cont = data.get("continue") or {}
+            if not cont:
+                break
+
+    # Mark unpublished rows that fell out of every category as gone.
+    with conn:
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS seen_now (pid INTEGER PRIMARY KEY)")
+        conn.execute("DELETE FROM seen_now")
+        conn.executemany("INSERT OR IGNORE INTO seen_now(pid) VALUES (?)", seen)
+        gone = conn.execute(
+            "UPDATE episodes SET status=?, updated_at=? WHERE status IN (?,?) "
+            "AND pageid NOT IN (SELECT pid FROM seen_now)",
+            (ST_GONE, now_iso, ST_DISCOVERED, ST_ERROR)).rowcount
+    if gone:
+        log.info("marked %d unpublished file(s) gone (left the category/deleted)", gone)
+    log.info("scan complete: %d file(s) in category set, %d newly discovered",
+             len(set(seen)), new_rows)
+    return len(set(seen)), new_rows
+
+
+# --------------------------------------------------------------------------
+# Stage 2a: the recorded revision and its images
+# --------------------------------------------------------------------------
+
+def choose_revision(cfg: Config, session: requests.Session, article: str,
+                    ts: str) -> Tuple[Optional[int], Optional[str]]:
+    """The article revision that was current when the recording was first
+    uploaded to Commons -- our best proxy for 'the version that was read'."""
+    if not ts:
+        return None, None
+    try:
+        data = api_get(session, cfg.enwiki_api, {
+            "action": "query", "titles": article, "redirects": "1",
+            "prop": "revisions", "rvlimit": "1", "rvdir": "older",
+            "rvstart": ts.replace("+00:00", "Z"), "rvprop": "ids|timestamp"})
+    except EpisodeError as exc:
+        log.warning("revision lookup failed for %s: %s", article, exc)
+        return None, None
+    pages = data.get("query", {}).get("pages", [])
+    if pages and not pages[0].get("missing"):
+        revs = pages[0].get("revisions") or []
+        if revs:
+            return int(revs[0]["revid"]), revs[0].get("timestamp")
+    return None, None
+
+
+def fetch_rendered(cfg: Config, session: requests.Session, article: str,
+                   revid: Optional[int]) -> str:
+    """Rendered HTML of the article, pinned to the recorded revision when
+    possible (falls back to the current article)."""
+    base = {"action": "parse", "prop": "text",
+            "disablelimitreport": "1", "disableeditsection": "1"}
+    if revid:
+        try:
+            params = dict(base)
+            params["oldid"] = str(revid)
+            data = api_get(session, cfg.enwiki_api, params)
+            return data["parse"]["text"]
+        except (EpisodeError, KeyError) as exc:
+            log.warning("parse oldid=%s failed (%s); using current article", revid, exc)
+    params = dict(base)
+    params["page"] = article
+    params["redirects"] = "1"
+    data = api_get(session, cfg.enwiki_api, params)
+    return data["parse"]["text"]
+
+
+class ArticleImageExtractor(HTMLParser):
+    """Collects the article's images in document order from rendered HTML.
+
+    MediaWiki wraps content images in <a href="/wiki/File:..."> anchors; the
+    caption (when there is one) follows in <figcaption>, a legacy
+    div.thumbcaption, or a gallery's div.gallerytext. Everything else in the
+    page (nav templates, math, external images) has no /wiki/File: anchor and
+    is ignored by construction.
+    """
+
+    _CAPTION_DIV = ("thumbcaption", "gallerytext")
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.cands: List[Dict[str, Any]] = []
+        self._a_file: Optional[str] = None
+        self._a_depth = 0
+        self._cap_open = 0
+        self._cap_idx: Optional[int] = None
+        self._cap_buf: List[str] = []
+        self._last_img: Optional[int] = None
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "a":
+            href = a.get("href", "")
+            if self._a_file is None and href.startswith("/wiki/File:"):
+                name = unquote(href[len("/wiki/File:"):]).replace("_", " ")
+                self._a_file = "File:" + name
+                self._a_depth = 1
+            elif self._a_file is not None:
+                self._a_depth += 1
+        elif tag == "img" and self._a_file is not None:
+            def dim(key: str) -> int:
+                try:
+                    return int(a.get(key, "0"))
+                except ValueError:
+                    return 0
+            self.cands.append({"file": self._a_file, "src": a.get("src", ""),
+                               "w": dim("width"), "h": dim("height"), "cap": ""})
+            self._last_img = len(self.cands) - 1
+        elif self._cap_open > 0 and tag in ("div", "figcaption"):
+            self._cap_open += 1
+        elif tag == "figcaption" or (
+                tag == "div" and any(c in a.get("class", "")
+                                     for c in self._CAPTION_DIV)):
+            if self._last_img is not None and not self.cands[self._last_img]["cap"]:
+                self._cap_open = 1
+                self._cap_idx = self._last_img
+                self._cap_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._a_file is not None:
+            self._a_depth -= 1
+            if self._a_depth <= 0:
+                self._a_file = None
+        elif self._cap_open > 0 and tag in ("div", "figcaption"):
+            self._cap_open -= 1
+            if self._cap_open == 0 and self._cap_idx is not None:
+                text = re.sub(r"\s+", " ", "".join(self._cap_buf)).strip()
+                self.cands[self._cap_idx]["cap"] = text
+                self._cap_idx = None
+                self._cap_buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cap_open > 0:
+            self._cap_buf.append(data)
+
+
+def extract_article_images(html_text: str, min_px: int,
+                           max_n: int) -> List[Dict[str, str]]:
+    """Filter + normalize the extractor's candidates. Only Wikimedia Commons
+    hosted files survive (path /wikipedia/commons/), which excludes enwiki's
+    local fair-use uploads by construction; tiny renders (icons, flags,
+    stub markers) fall below min_px."""
+    parser = ArticleImageExtractor()
+    try:
+        parser.feed(html_text)
+    except Exception as exc:  # noqa: BLE001 - hostile HTML must not kill runs
+        log.warning("image extraction aborted: %s", exc)
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for c in parser.cands:
+        src = c["src"]
+        if src.startswith("//"):
+            src = "https:" + src
+        if not src.startswith("https://upload.wikimedia.org/"):
+            continue
+        if "/wikipedia/commons/" not in src:
+            continue  # free files only; local enwiki (fair use) excluded
+        if c["w"] and c["h"] and min(c["w"], c["h"]) < min_px:
+            continue
+        if c["file"] in seen:
+            continue
+        seen.add(c["file"])
+        cap = re.sub(r"\[\d+\]", "", c["cap"])
+        cap = re.sub(r"\s+", " ", cap).strip()
+        out.append({"file": c["file"], "src": src, "cap": cap[:200]})
+        if len(out) >= max_n:
+            break
+    return out
+
+
+def commons_thumb_map(cfg: Config, session: requests.Session,
+                      files: List[str], width: int) -> Dict[str, str]:
+    """Quality thumbnail URLs for a batch of Commons file titles."""
+    result: Dict[str, str] = {}
+    for i in range(0, len(files), 50):
+        batch = files[i:i + 50]
+        data = api_get(session, cfg.commons_api, {
+            "action": "query", "titles": "|".join(batch),
+            "prop": "imageinfo", "iiprop": "url", "iiurlwidth": str(width)})
+        q = data.get("query", {})
+        denorm = {n["to"]: n["from"] for n in q.get("normalized", [])}
+        for pg in q.get("pages", []):
+            title = pg.get("title", "")
+            orig = denorm.get(title, title)
+            infos = pg.get("imageinfo") or []
+            if not infos:
+                continue
+            url = infos[0].get("thumburl") or infos[0].get("url")
+            if url:
+                result[orig] = url
+    return result
+
+
+def download_small(cfg: Config, session: requests.Session, url: str,
+                   dest: str, cap_mb: int = 40) -> None:
+    host = urlparse(url).hostname or ""
+    require(host in ALLOWED_DOWNLOAD_HOSTS, "refusing image download from " + host)
+    cap = cap_mb * 1024 * 1024
+    got = 0
+    with open(dest, "wb") as out:
+        with session.get(url, stream=True, timeout=(10, 120)) as r:
+            if r.status_code != 200:
+                raise EpisodeError("image HTTP %d for %s" % (r.status_code, url))
+            for chunk in r.iter_content(chunk_size=65536):
+                got += len(chunk)
+                if got > cap:
+                    raise EpisodeError("image exceeded %d MB cap" % cap_mb)
+                out.write(chunk)
+    ensure(got > 0 and os.path.getsize(dest) == got, "image landed on disk")
+
+
+def _ffimg(cfg: Config, in_args: List[str], dest: str, quality: int) -> None:
+    """Run an ffmpeg still-image operation to dest atomically."""
+    part = dest + ".part"
+    cmd = (["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+           + in_args + ["-frames:v", "1", "-q:v", str(quality), "-f", "image2", part])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        if os.path.exists(part):
+            os.unlink(part)
+        raise EpisodeError("ffmpeg image op failed: " + proc.stderr.strip()[:300])
+    ensure(os.path.getsize(part) > 0, "image op produced output")
+    os.replace(part, dest)
+
+
+def make_square_art(cfg: Config, src: str, dest: str, size: int) -> None:
+    """Letterbox onto a white square canvas (composites alpha correctly)."""
+    _ffimg(cfg, ["-f", "lavfi", "-i", "color=white:s=%dx%d" % (size, size),
+                 "-i", src, "-filter_complex",
+                 "[1]scale=%d:%d:force_original_aspect_ratio=decrease[im];"
+                 "[0][im]overlay=(W-w)/2:(H-h)/2:format=auto,format=yuvj420p"
+                 % (size, size)],
+           dest, quality=3)
+
+
+def make_fit_image(cfg: Config, src: str, dest: str, width: int) -> None:
+    """Downscale to at most `width` wide (never upscale)."""
+    _ffimg(cfg, ["-i", src, "-vf",
+                 "scale=min(%d\\,iw):-2,format=yuvj420p" % width],
+           dest, quality=4)
+
+
+def process_images(cfg: Config, session: requests.Session, pageid: int,
+                   article: str, revid: Optional[int]) -> Tuple[List[Dict[str, str]], int]:
+    """Fetch, filter, resize, and self-host the recorded revision's images.
+    Returns (images list for images_json, has_art). Best-effort by contract:
+    callers treat any failure as 'no images'."""
+    html_text = fetch_rendered(cfg, session, article, revid)
+    cands = extract_article_images(html_text, cfg.img_min_px, cfg.img_max)
+    if not cands:
+        return [], 0
+    urls = commons_thumb_map(cfg, session, [c["file"] for c in cands],
+                             cfg.img_art_size)
+    images: List[Dict[str, str]] = []
+    has_art = 0
+    for idx, c in enumerate(cands):
+        url = urls.get(c["file"])
+        if not url:
+            continue
+        tmp = os.path.join(cfg.tmp_dir, "img-%d-%d" % (pageid, idx))
+        try:
+            download_small(cfg, session, url, tmp)
+            rel = "chapters/img/%d-%02d.jpg" % (pageid, idx)
+            make_fit_image(cfg, tmp, os.path.join(cfg.web_dir, rel), cfg.img_width)
+            if not has_art:
+                make_square_art(cfg, tmp,
+                                os.path.join(cfg.ep_art_dir, "%d.jpg" % pageid),
+                                cfg.img_art_size)
+                has_art = 1
+            images.append({
+                "file": c["file"],
+                "page": "https://commons.wikimedia.org/wiki/"
+                        + quote(c["file"].replace(" ", "_")),
+                "img": rel, "cap": c["cap"]})
+        except (EpisodeError, ContractViolation, requests.RequestException,
+                subprocess.TimeoutExpired) as exc:
+            log.warning("image %s skipped: %s", c["file"], exc)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        time.sleep(0.2)
+    return images, has_art
+
+
+# --------------------------------------------------------------------------
+# Stage 2b: enrich
+# --------------------------------------------------------------------------
+
+def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
+           pageid: int) -> sqlite3.Row:
+    data = api_get(session, cfg.commons_api, {
+        "action": "query", "pageids": str(pageid),
+        "prop": "imageinfo|globalusage",
+        "iiprop": "url|size|sha1|mime|timestamp|user|extmetadata",
+        "iiextmetadatafilter": "Artist|LicenseShortName|LicenseUrl|UsageTerms",
+        "iilimit": "500",  # all versions: the oldest is the recording date
+        "guprop": "url|namespace", "gunamespace": "0", "gulimit": "500",
+    })
+    pages = data.get("query", {}).get("pages", [])
+    if not pages or pages[0].get("missing"):
+        raise EpisodeError("file no longer exists on Commons (pageid %d)" % pageid)
+    page = pages[0]
+    infos = page.get("imageinfo") or []
+    if not infos:
+        raise EpisodeError("no imageinfo for pageid %d" % pageid)
+    ii = infos[0]  # newest version: what we download
+
+    file_url = ii.get("url", "")
+    host = urlparse(file_url).hostname or ""
+    require(host in ALLOWED_DOWNLOAD_HOSTS, "download host not allowlisted: " + host)
+
+    all_ts = [i.get("timestamp") for i in infos if i.get("timestamp")]
+    first_ts = min(all_ts) if all_ts else (ii.get("timestamp") or "")
+
+    ext = {k: v.get("value", "") for k, v in (ii.get("extmetadata") or {}).items()}
+    artist = strip_html(ext.get("Artist", "")) or ii.get("user", "") or "a Wikipedia volunteer"
+    license_name = strip_html(ext.get("LicenseShortName", "")) or \
+        strip_html(ext.get("UsageTerms", "")) or "see file page for license"
+    license_url = ext.get("LicenseUrl", "").strip()
+
+    article_title, article_url = None, None
+    for use in (page.get("globalusage") or []):
+        if use.get("wiki") == "en.wikipedia.org":
+            article_title = use.get("title")
+            article_url = use.get("url")
+            break
+
+    summary, article_class = "", ""
+    rev_id, rev_ts, rev_url = None, None, None
+    if article_title:
+        try:
+            wdata = api_get(session, cfg.enwiki_api, {
+                "action": "query", "titles": article_title, "redirects": "1",
+                "prop": "extracts|pageassessments", "exintro": "1",
+                "explaintext": "1", "exchars": "1200", "palimit": "max"})
+            wpages = wdata.get("query", {}).get("pages", [])
+            if wpages and not wpages[0].get("missing"):
+                summary = (wpages[0].get("extract") or "").strip()
+                article_class = best_class(wpages[0].get("pageassessments"))
+        except EpisodeError as exc:
+            log.warning("enwiki enrichment failed for %s: %s", article_title, exc)
+        rev_id, rev_ts = choose_revision(cfg, session, article_title, first_ts)
+        if rev_id:
+            rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
+
+    row = conn.execute("SELECT commons_title FROM episodes WHERE pageid=?",
+                       (pageid,)).fetchone()
+    require(row is not None, "enrich() called for unknown pageid %d" % pageid)
+    base_title = article_title or fallback_title(row["commons_title"])
+    episode_title = base_title
+    clash = conn.execute(
+        "SELECT COUNT(*) AS n FROM episodes WHERE episode_title=? AND pageid<>?",
+        (episode_title, pageid)).fetchone()["n"]
+    if clash:
+        fb = fallback_title(row["commons_title"])
+        episode_title = "%s (%s)" % (base_title, fb if fb != base_title else str(pageid))
+
+    # Best-effort imagery from the recorded revision. Never blocks the episode.
+    images: List[Dict[str, str]] = []
+    has_art = 0
+    if cfg.img_enabled and article_title:
+        try:
+            images, has_art = process_images(cfg, session, pageid,
+                                             article_title, rev_id)
+        except Exception as exc:  # noqa: BLE001 - imagery is optional by contract
+            log.warning("image pipeline failed for %s (continuing without): %s",
+                        article_title, exc)
+            images, has_art = [], 0
+
+    with conn:
+        conn.execute(
+            "UPDATE episodes SET file_url=?, desc_url=?, sha1=?, byte_size=?, mime=?,"
+            " upload_ts=?, first_upload_ts=?, uploader=?, artist=?,"
+            " license_name=?, license_url=?, article_title=?, article_url=?,"
+            " summary=?, article_class=?, rev_id=?, rev_ts=?, rev_url=?,"
+            " images_json=?, has_art=?, episode_title=?, updated_at=?"
+            " WHERE pageid=?",
+            (file_url, ii.get("descriptionurl", ""), (ii.get("sha1") or "").lower(),
+             int(ii.get("size") or 0), ii.get("mime", ""), ii.get("timestamp", ""),
+             first_ts, ii.get("user", ""), artist, license_name, license_url,
+             article_title, article_url, summary, article_class,
+             rev_id, rev_ts, rev_url,
+             json.dumps(images, ensure_ascii=False) if images else None, has_art,
+             episode_title, iso(utcnow()), pageid))
+    result = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    ensure(result is not None and result["file_url"], "enrichment persisted for %d" % pageid)
+    return result
+
+
+# --------------------------------------------------------------------------
+# Stage 3: fetch audio
+# --------------------------------------------------------------------------
+
+def fetch_original(cfg: Config, session: requests.Session, row: sqlite3.Row) -> str:
+    url = row["file_url"]
+    host = urlparse(url).hostname or ""
+    require(host in ALLOWED_DOWNLOAD_HOSTS, "refusing download from " + host)
+    expected_size = int(row["byte_size"] or 0)
+    expected_sha1 = (row["sha1"] or "").lower()
+    cap = cfg.max_download_mb * 1024 * 1024
+    if expected_size > cap:
+        raise EpisodeError("original is %.1f MB, over max_download_mb=%d"
+                           % (expected_size / 1048576.0, cfg.max_download_mb))
+
+    fd, tmp_path = tempfile.mkstemp(prefix="orig-%d-" % row["pageid"], dir=cfg.tmp_dir)
+    digest = hashlib.sha1()
+    got = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            with session.get(url, stream=True, timeout=(10, 600)) as r:
+                if r.status_code != 200:
+                    raise EpisodeError("download HTTP %d for %s" % (r.status_code, url))
+                for chunk in r.iter_content(chunk_size=65536):
+                    got += len(chunk)
+                    if got > cap:
+                        raise EpisodeError("download exceeded size cap")
+                    digest.update(chunk)
+                    out.write(chunk)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+    if expected_size and got != expected_size:
+        os.unlink(tmp_path)
+        raise EpisodeError("size mismatch: expected %d, got %d bytes" % (expected_size, got))
+    if expected_sha1 and digest.hexdigest() != expected_sha1:
+        os.unlink(tmp_path)
+        raise EpisodeError("SHA-1 mismatch on downloaded file (corruption or tampering)")
+    ensure(os.path.getsize(tmp_path) == got and got > 0, "download landed on disk intact")
+    return tmp_path
+
+
+# --------------------------------------------------------------------------
+# Stage 4: transcode + chapters
+# --------------------------------------------------------------------------
+
+def ffprobe_duration(path: str) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nw=1:nk=1", path],
+        capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise EpisodeError("ffprobe failed: " + out.stderr.strip()[:400])
+    try:
+        return float(out.stdout.strip())
+    except ValueError:
+        raise EpisodeError("ffprobe returned no duration for " + path)
+
+
+def transcode(cfg: Config, pageid: int, title: str, artist: str,
+              src: str) -> Tuple[str, int, float]:
+    """Ogg/whatever -> normalized MP3 in web_dir/audio. Returns
+    (filename, bytes, duration_seconds)."""
+    require(os.path.isfile(src) and os.path.getsize(src) > 0, "source audio exists")
+    fname = "%d-%s.mp3" % (pageid, slugify(title))
+    dest = os.path.join(cfg.audio_dir, fname)
+    part = dest + ".part"
+
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+           "-i", src, "-vn"]
+    if cfg.mono:
+        cmd += ["-ac", "1"]
+    cmd += ["-ar", "44100"]
+    if cfg.loudnorm:
+        cmd += ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]  # -16 LUFS: podcast norm
+    cmd += ["-codec:a", "libmp3lame", "-b:a", "%dk" % cfg.bitrate_kbps,
+            "-f", "mp3",  # output goes to a .part temp name; never infer format
+            "-id3v2_version", "3",
+            "-metadata", "title=" + title,
+            "-metadata", "artist=" + artist,
+            "-metadata", "album=" + cfg.title,
+            part]
+    # CWE-78: list form, no shell; title/artist are data, not code.
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=cfg.ffmpeg_timeout)
+    if proc.returncode != 0:
+        if os.path.exists(part):
+            os.unlink(part)
+        raise EpisodeError("ffmpeg failed: " + proc.stderr.strip()[:400])
+
+    duration = ffprobe_duration(part)
+    ensure(duration > 0, "transcoded file has positive duration")
+    os.replace(part, dest)
+    size = os.path.getsize(dest)
+    ensure(size > 0, "transcoded file is non-empty")
+    return fname, size, duration
+
+
+def build_chapter_list(cfg: Config, row: sqlite3.Row) -> List[Dict[str, Any]]:
+    """Evenly spaced image chapters across the episode. Timing is arbitrary
+    by necessity: nothing maps article sections to audio positions without
+    speech alignment, so this is a slideshow, not a table of contents."""
+    try:
+        images = json.loads(row["images_json"] or "[]")
+    except (ValueError, TypeError):
+        return []
+    duration = float(row["duration_s"] or 0)
+    if not images or duration <= 0:
+        return []
+    n = len(images)
+    out = []
+    for i, im in enumerate(images):
+        title = im.get("cap") or re.sub(
+            r"^File:|\.[A-Za-z0-9]{1,5}$", "", im.get("file", ""))
+        out.append({"start": duration * i / n,
+                    "title": truncate(title, 80) or "Image %d" % (i + 1),
+                    "img": im.get("img", ""), "page": im.get("page", "")})
+    return out
+
+
+def embed_id3_chapters(cfg: Config, path: str, row: sqlite3.Row) -> None:
+    """Write CTOC/CHAP frames with per-chapter APIC images plus a front-cover
+    APIC. Apple Podcasts, Overcast, and Pocket Casts display these while
+    playing. Never fails the episode: tagging is decoration."""
+    if not (HAVE_MUTAGEN and cfg.embed_id3):
+        return
+    try:
+        chapters = build_chapter_list(cfg, row)
+        try:
+            tags = ID3(path)
+        except ID3NoHeaderError:
+            tags = ID3()
+        tags.delall("CHAP")
+        tags.delall("CTOC")
+        tags.delall("APIC")
+        art_path = os.path.join(cfg.ep_art_dir, "%d.jpg" % row["pageid"])
+        if row["has_art"] and os.path.isfile(art_path):
+            with open(art_path, "rb") as fh:
+                tags.add(APIC(encoding=3, mime="image/jpeg", type=3,
+                              desc="cover", data=fh.read()))
+        ids: List[str] = []
+        duration_ms = int(float(row["duration_s"] or 0) * 1000)
+        for i, ch in enumerate(chapters):
+            cid = "ch%02d" % i
+            ids.append(cid)
+            end_ms = (int(chapters[i + 1]["start"] * 1000)
+                      if i + 1 < len(chapters) else duration_ms)
+            sub = [TIT2(encoding=3, text=[ch["title"]])]
+            img_path = os.path.join(cfg.web_dir, ch["img"])
+            if os.path.isfile(img_path):
+                with open(img_path, "rb") as fh:
+                    sub.append(APIC(encoding=3, mime="image/jpeg", type=0,
+                                    desc="", data=fh.read()))
+            tags.add(CHAP(element_id=cid, start_time=int(ch["start"] * 1000),
+                          end_time=end_ms, sub_frames=sub))
+        if ids:
+            tags.add(CTOC(element_id="toc",
+                          flags=CTOCFlags.TOP_LEVEL | CTOCFlags.ORDERED,
+                          child_element_ids=ids,
+                          sub_frames=[TIT2(encoding=3, text=["Chapters"])]))
+        tags.save(path, v2_version=3)
+    except Exception as exc:  # noqa: BLE001 - tagging must never block publish
+        log.warning("ID3 chapter embed failed for %s: %s", path, exc)
+
+
+# --------------------------------------------------------------------------
+# Stage 5: publish (per-episode orchestration)
+# --------------------------------------------------------------------------
+
+def process_episode(cfg: Config, session: requests.Session,
+                    conn: sqlite3.Connection, pageid: int) -> bool:
+    """Take one catalog row all the way to published. Returns True on success;
+    on failure records the error and increments attempts (retried next run)."""
+    try:
+        row = enrich(cfg, session, conn, pageid)
+
+        have_mp3 = bool(row["mp3_file"]) and \
+            os.path.isfile(os.path.join(cfg.audio_dir, row["mp3_file"]))
+        if not have_mp3:
+            src = fetch_original(cfg, session, row)
+            try:
+                fname, size, duration = transcode(
+                    cfg, pageid, row["episode_title"], row["artist"], src)
+            finally:
+                if os.path.exists(src):
+                    if cfg.keep_originals:
+                        shutil.move(src, os.path.join(
+                            cfg.originals_dir, os.path.basename(src)))
+                    else:
+                        os.unlink(src)
+            with conn:
+                conn.execute("UPDATE episodes SET mp3_file=?, mp3_bytes=?, duration_s=?,"
+                             " updated_at=? WHERE pageid=?",
+                             (fname, size, duration, iso(utcnow()), pageid))
+            row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+            if row["images_json"]:
+                embed_id3_chapters(cfg, os.path.join(cfg.audio_dir, fname), row)
+                with conn:  # tag bytes changed the enclosure length
+                    conn.execute("UPDATE episodes SET mp3_bytes=? WHERE pageid=?",
+                                 (os.path.getsize(os.path.join(cfg.audio_dir, fname)),
+                                  pageid))
+                row = conn.execute("SELECT * FROM episodes WHERE pageid=?",
+                                   (pageid,)).fetchone()
+
+        # HDZ: assert the world is in order before the visible side effect.
+        require(bool(row["mp3_file"]), "mp3 recorded in catalog before publish")
+        require(os.path.isfile(os.path.join(cfg.audio_dir, row["mp3_file"])),
+                "mp3 exists on disk before publish")
+        require(float(row["duration_s"] or 0) > 0, "duration known before publish")
+        now = iso(utcnow())
+        with conn:
+            conn.execute("UPDATE episodes SET status=?, published_at=?, last_error=NULL,"
+                         " updated_at=? WHERE pageid=?",
+                         (ST_PUBLISHED, now, now, pageid))
+        log.info("published: %s (%s%s)", row["episode_title"],
+                 hms(row["duration_s"]),
+                 ", %d image(s)" % len(json.loads(row["images_json"] or "[]"))
+                 if row["images_json"] else "")
+        time.sleep(1.0)  # politeness between full-file downloads
+        return True
+
+    except (EpisodeError, ContractViolation, requests.RequestException) as exc:
+        now = iso(utcnow())
+        with conn:
+            conn.execute("UPDATE episodes SET status=?, attempts=attempts+1,"
+                         " last_error=?, updated_at=? WHERE pageid=?",
+                         (ST_ERROR, str(exc)[:1000], now, pageid))
+        log.warning("episode %d failed (will retry): %s", pageid, exc)
+        return False
+
+
+def pick_new_uploads(cfg: Config, conn: sqlite3.Connection) -> List[int]:
+    rows = conn.execute(
+        "SELECT pageid FROM episodes WHERE is_new_upload=1 AND status IN (?,?)"
+        " AND attempts < ? ORDER BY cm_timestamp ASC",
+        (ST_DISCOVERED, ST_ERROR, cfg.max_attempts)).fetchall()
+    return [r["pageid"] for r in rows]
+
+
+def archive_published_today(conn: sqlite3.Connection) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) AS n FROM episodes WHERE is_new_upload=0"
+        " AND published_at IS NOT NULL AND date(published_at)=date('now')"
+    ).fetchone()["n"]
+
+
+def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
+                            limit: int) -> List[int]:
+    rows = conn.execute(
+        "SELECT pageid FROM episodes WHERE is_new_upload=0 AND status IN (?,?)"
+        " AND attempts < ? ORDER BY drip_rank ASC LIMIT ?",
+        (ST_DISCOVERED, ST_ERROR, cfg.max_attempts, limit)).fetchall()
+    return [r["pageid"] for r in rows]
+
+
+def select_and_publish(cfg: Config, session: requests.Session,
+                       conn: sqlite3.Connection) -> Dict[str, int]:
+    stats = {"new_published": 0, "archive_published": 0, "failed": 0}
+
+    for pid in pick_new_uploads(cfg, conn):
+        if process_episode(cfg, session, conn, pid):
+            stats["new_published"] += 1
+        else:
+            stats["failed"] += 1
+
+    # Idempotent daily quota: count what's already out today (UTC), top up.
+    already = archive_published_today(conn)
+    quota = max(0, cfg.drip_per_day - already)
+    if already:
+        log.info("archive drip: %d already published today, quota remaining %d",
+                 already, quota)
+    if quota:
+        for pid in pick_archive_candidates(cfg, conn, limit=quota * 4 + 8):
+            if stats["archive_published"] >= quota:
+                break
+            if process_episode(cfg, session, conn, pid):
+                stats["archive_published"] += 1
+            else:
+                stats["failed"] += 1
+    return stats
+
+
+# --------------------------------------------------------------------------
+# Rendering: description, chapters JSON, RSS feed
+# --------------------------------------------------------------------------
+
+def recorded_when(row: sqlite3.Row) -> str:
+    ts = row["first_upload_ts"] or row["upload_ts"] or row["cm_timestamp"] or ""
+    if not ts:
+        return "an unknown date"
+    try:
+        return parse_iso(ts).strftime("%B %Y")
+    except ValueError:
+        return "an unknown date"
+
+
+def episode_description(cfg: Config, row: sqlite3.Row) -> str:
+    parts = []
+    if row["summary"]:
+        parts.append(truncate(row["summary"], 1000))
+    credit = ["Read by %s. Recorded %s; the article may have changed since."
+              % (row["artist"] or "a Wikipedia volunteer", recorded_when(row))]
+    if row["rev_url"]:
+        credit.append("The article as it stood when recorded: %s" % row["rev_url"])
+    if row["article_url"]:
+        credit.append("Article today: %s" % row["article_url"])
+    if row["desc_url"]:
+        credit.append("Original recording: %s" % row["desc_url"])
+    lic = "License: %s" % (row["license_name"] or "see file page")
+    if row["license_url"]:
+        lic += " (%s)" % row["license_url"]
+    credit.append(lic + ". This episode is a format-shifted (MP3) copy "
+                        "redistributed under the same license.")
+    if row["images_json"]:
+        credit.append("Chapter images come from the recorded article via "
+                      "Wikimedia Commons; each chapter links its file page "
+                      "for credits.")
+    parts.append(" ".join(credit))
+    if cfg.disclaimer:
+        parts.append("This show is an independent community project, "
+                     "not affiliated with or endorsed by the Wikimedia Foundation.")
+    return "\n\n".join(parts)
+
+
+def published_rows(cfg: Config, conn: sqlite3.Connection,
+                   limit: int = 0) -> List[sqlite3.Row]:
+    q = ("SELECT * FROM episodes WHERE status=? "
+         "ORDER BY published_at DESC, pageid DESC")
+    args: List[Any] = [ST_PUBLISHED]
+    if limit:
+        q += " LIMIT ?"
+        args.append(limit)
+    rows = conn.execute(q, args).fetchall()
+    # Invariant: everything we are about to offer the world exists on disk.
+    ok = []
+    for r in rows:
+        if r["mp3_file"] and os.path.isfile(os.path.join(cfg.audio_dir, r["mp3_file"])):
+            ok.append(r)
+        else:
+            log.error("published row %d missing mp3 %r; excluded from output "
+                      "(re-run after fixing)", r["pageid"], r["mp3_file"])
+    return ok
+
+
+def render_chapters(cfg: Config, conn: sqlite3.Connection) -> int:
+    """Podcasting 2.0 chapters JSON, one file per episode with images.
+    Pure function of the database (plus base_url)."""
+    count = 0
+    for r in published_rows(cfg, conn):
+        chapters = build_chapter_list(cfg, r)
+        if not chapters:
+            continue
+        payload = {"version": "1.2.0", "chapters": [
+            {"startTime": round(ch["start"], 1), "title": ch["title"],
+             "img": cfg.base_url + "/" + ch["img"], "url": ch["page"]}
+            for ch in chapters]}
+        atomic_write_bytes(
+            os.path.join(cfg.chapters_dir, "%d.json" % r["pageid"]),
+            json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"))
+        count += 1
+    if count:
+        log.info("wrote %d chapters file(s)", count)
+    return count
+
+
+def _sub(parent: ET.Element, tag: str, text: Optional[str] = None,
+         attrib: Optional[Dict[str, str]] = None) -> ET.Element:
+    el = ET.SubElement(parent, tag, attrib or {})
+    if text is not None:
+        el.text = text
+    return el
+
+
+def render_feed(cfg: Config, conn: sqlite3.Connection) -> str:
+    rows = published_rows(cfg, conn, cfg.feed_max_items)
+    artwork_url = cfg.base_url + "/" + quote(cfg.artwork_file)
+
+    rss = ET.Element("rss", {"version": "2.0"})
+    ch = ET.SubElement(rss, "channel")
+    _sub(ch, "title", cfg.title)
+    _sub(ch, "link", cfg.site_url)
+    _sub(ch, "{%s}link" % ATOM_NS, attrib={
+        "href": cfg.feed_url, "rel": "self", "type": "application/rss+xml"})
+    _sub(ch, "description", cfg.description +
+         ("\n\nThis show is an independent community project, not affiliated "
+          "with or endorsed by the Wikimedia Foundation." if cfg.disclaimer else ""))
+    _sub(ch, "language", cfg.language)
+    _sub(ch, "generator", "spokenpod/%s" % VERSION)
+    _sub(ch, "copyright", "Recordings by their credited readers, "
+                          "CC BY-SA and similar free licenses; see each episode.")
+    if rows:
+        _sub(ch, "lastBuildDate", rfc2822(parse_iso(rows[0]["published_at"])))
+    _sub(ch, "{%s}author" % ITUNES_NS, cfg.author)
+    owner = _sub(ch, "{%s}owner" % ITUNES_NS)
+    _sub(owner, "{%s}name" % ITUNES_NS, cfg.owner_name)
+    _sub(owner, "{%s}email" % ITUNES_NS, cfg.owner_email)
+    _sub(ch, "{%s}image" % ITUNES_NS, attrib={"href": artwork_url})
+    img = _sub(ch, "image")
+    _sub(img, "url", artwork_url)
+    _sub(img, "title", cfg.title)
+    _sub(img, "link", cfg.site_url)
+    cat = _sub(ch, "{%s}category" % ITUNES_NS, attrib={"text": cfg.category})
+    if cfg.subcategory:
+        _sub(cat, "{%s}category" % ITUNES_NS, attrib={"text": cfg.subcategory})
+    _sub(ch, "{%s}explicit" % ITUNES_NS, "true" if cfg.explicit else "false")
+    if cfg.subtitle:
+        _sub(ch, "{%s}subtitle" % ITUNES_NS, cfg.subtitle)
+    _sub(ch, "{%s}type" % ITUNES_NS, "episodic")
+    _sub(ch, "{%s}guid" % PODCAST_NS,
+         str(uuid.uuid5(PODCAST_GUID_NS, re.sub(r"^https?://", "", cfg.feed_url))))
+    if cfg.new_feed_url:
+        _sub(ch, "{%s}new-feed-url" % ITUNES_NS, cfg.new_feed_url)
+
+    for r in rows:
+        item = _sub(ch, "item")
+        _sub(item, "title", r["episode_title"] or fallback_title(r["commons_title"]))
+        _sub(item, "guid", "spokenpod-commons-%d" % r["pageid"],
+             attrib={"isPermaLink": "false"})
+        _sub(item, "pubDate", rfc2822(parse_iso(r["published_at"])))
+        _sub(item, "link", r["article_url"] or r["desc_url"] or cfg.site_url)
+        _sub(item, "description", episode_description(cfg, r))
+        enclosure_url = cfg.base_url + "/audio/" + quote(r["mp3_file"])
+        if cfg.enclosure_prefix:  # e.g. OP3 download analytics
+            enclosure_url = cfg.enclosure_prefix + enclosure_url
+        _sub(item, "enclosure", attrib={
+            "url": enclosure_url,
+            "length": str(int(r["mp3_bytes"] or 0)),
+            "type": "audio/mpeg"})
+        _sub(item, "{%s}duration" % ITUNES_NS, hms(float(r["duration_s"] or 0)))
+        if r["artist"]:
+            _sub(item, "{%s}author" % ITUNES_NS, r["artist"])
+        _sub(item, "{%s}episodeType" % ITUNES_NS, "full")
+        art_path = os.path.join(cfg.ep_art_dir, "%d.jpg" % r["pageid"])
+        if cfg.episode_images and r["has_art"] and os.path.isfile(art_path):
+            _sub(item, "{%s}image" % ITUNES_NS, attrib={
+                "href": cfg.base_url + "/art/episodes/%d.jpg" % r["pageid"]})
+        chapters_path = os.path.join(cfg.chapters_dir, "%d.json" % r["pageid"])
+        if os.path.isfile(chapters_path):
+            _sub(item, "{%s}chapters" % PODCAST_NS, attrib={
+                "url": cfg.base_url + "/chapters/%d.json" % r["pageid"],
+                "type": "application/json+chapters"})
+
+    tree = ET.ElementTree(rss)
+    if hasattr(ET, "indent"):
+        ET.indent(tree)
+    buf = ET.tostring(rss, encoding="utf-8", xml_declaration=True)
+    out_path = os.path.join(cfg.web_dir, "feed.xml")
+    atomic_write_bytes(out_path, buf)
+    ET.parse(out_path)  # postcondition: what we published is well-formed XML
+    log.info("wrote %s (%d item(s), %.1f KB)", out_path, len(rows), len(buf) / 1024.0)
+    return out_path
+
+
+# --------------------------------------------------------------------------
+# Static site: CSS, JS, pages, episodes.json
+# --------------------------------------------------------------------------
+
+SITE_CSS = """
+:root{--ink:#1b1b1f;--paper:#fffdfa;--muted:#6b6b74;--accent:#8a2015;
+--rule:#e6e3dc;--wash:#f6f4ef;
+--serif:"Linux Libertine O","Linux Libertine",Georgia,"Times New Roman",serif;
+--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.65 var(--serif)}
+main{max-width:44rem;margin:0 auto;padding:1.5rem 1.25rem 4rem}
+a{color:var(--accent)}a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{
+outline:2px solid var(--accent);outline-offset:2px}
+header.masthead{border-bottom:4px double var(--rule);padding:1.5rem 0 1rem;margin-bottom:.5rem}
+h1{font-size:2rem;line-height:1.15;margin:0 0 .35rem;font-weight:700}
+.tagline{margin:0;color:var(--muted);font-style:italic}
+.feedbox{background:var(--wash);border:1px solid var(--rule);padding:.7rem .9rem;
+margin:1.25rem 0 0;font-family:var(--mono);font-size:.8rem;word-break:break-all}
+.feedbox b{font-family:var(--serif);font-size:.95rem;display:block;margin-bottom:.25rem}
+article.ep{border-bottom:1px solid var(--rule);padding:1.6rem 0}
+article.ep h2{font-size:1.35rem;margin:0 0 .2rem;line-height:1.25}
+article.ep h2 a{color:inherit;text-decoration:none}
+article.ep h2 a:hover{color:var(--accent)}
+.entryline{font-family:var(--mono);font-size:.72rem;letter-spacing:.08em;
+text-transform:uppercase;color:var(--muted);margin:0 0 .8rem}
+.entryline b{color:var(--accent);font-weight:600}
+.badge{display:inline-block;border:1px solid var(--accent);color:var(--accent);
+padding:0 .35em;margin-right:.5em;font-weight:600}
+audio{width:100%;margin:.2rem 0 .8rem}
+.ep p{margin:.4rem 0}
+.slides{float:right;width:200px;margin:0 0 .6rem 1rem}
+.slides img,.thumb{width:200px;height:auto;border:1px solid var(--rule);display:block}
+.thumb{float:right;margin:0 0 .6rem 1rem}
+.slides figcaption{font-size:.72rem;color:var(--muted);line-height:1.35;padding-top:.25rem}
+.srclinks{font-size:.85rem;color:var(--muted);clear:none}
+.srclinks a{margin-right:1rem}
+.vote{font-family:var(--mono);font-size:.85rem;white-space:nowrap}
+.vote button{background:none;border:1px solid var(--rule);color:var(--muted);
+cursor:pointer;padding:.05rem .5rem;font-size:.85rem}
+.vote button.on{border-color:var(--accent);color:var(--accent)}
+.vote .v-n{display:inline-block;min-width:2.2em;text-align:center;font-weight:600}
+details.cmts{margin-top:.8rem;font-size:.92rem}
+details.cmts summary{cursor:pointer;color:var(--muted);font-family:var(--mono);
+font-size:.78rem;letter-spacing:.06em;text-transform:uppercase}
+.c-item{border-left:2px solid var(--rule);padding:.2rem 0 .2rem .8rem;margin:.6rem 0}
+.c-item b{font-size:.9rem}
+.c-at{color:var(--muted);font-family:var(--mono);font-size:.72rem}
+.c-item p{margin:.15rem 0 0;white-space:pre-wrap}
+.c-form input[type=text],.c-form textarea{width:100%;font:inherit;font-size:.92rem;
+border:1px solid var(--rule);background:var(--paper);padding:.4rem;margin:.25rem 0}
+.c-form textarea{min-height:4.5em}
+.c-form button{font:inherit;font-size:.85rem;border:1px solid var(--accent);
+color:var(--accent);background:none;padding:.25rem 1rem;cursor:pointer}
+.c-form .hp{position:absolute;left:-6000px;width:1px;height:1px;opacity:0}
+.c-msg{font-size:.8rem;color:var(--muted);font-family:var(--mono)}
+footer{margin-top:2.5rem;color:var(--muted);font-size:.85rem;
+border-top:1px solid var(--rule);padding-top:1rem}
+.controls{background:var(--wash);border:1px solid var(--rule);padding:.9rem;
+margin:1rem 0;font-size:.85rem;display:grid;gap:.55rem;
+grid-template-columns:repeat(auto-fit,minmax(13rem,1fr))}
+.controls label{display:block;font-family:var(--mono);font-size:.68rem;
+letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.controls input,.controls select{font:inherit;font-size:.9rem;width:100%;
+border:1px solid var(--rule);background:var(--paper);padding:.25rem .4rem}
+.controls .pair{display:flex;gap:.4rem}
+.controls .classes{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.7rem;
+font-family:var(--mono);font-size:.78rem}
+.controls .classes input{width:auto}
+#count{grid-column:1/-1;font-family:var(--mono);font-size:.78rem;color:var(--muted)}
+ul.arch{list-style:none;padding:0;margin:0}
+ul.arch li{border-bottom:1px solid var(--rule);padding:.55rem 0;display:flex;
+gap:.8rem;align-items:baseline;flex-wrap:wrap}
+ul.arch .d,ul.arch .t,ul.arch .sc,ul.arch .rd{font-family:var(--mono);
+font-size:.75rem;color:var(--muted);white-space:nowrap}
+ul.arch .sc{min-width:2.5em}
+ul.arch a.tt{flex:1;min-width:12rem;text-decoration:none;color:var(--ink)}
+ul.arch a.tt:hover{color:var(--accent)}
+@media (max-width:520px){.slides,.thumb{float:none;width:100%}
+.slides img,.thumb{width:100%}}
+@media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+"""
+
+JS_INDEX = """
+(function(){
+"use strict";
+var API=(document.body.getAttribute("data-api")||"api").replace(/\\/$/,"");
+var LOAD=Date.now();
+function all(sel,el){return Array.prototype.slice.call((el||document).querySelectorAll(sel));}
+function fv(f,n){var el=f.querySelector('[name="'+n+'"]');return el?el.value:"";}
+function cid(){try{var k="spokenpod_cid",v=localStorage.getItem(k);
+ if(!v){v=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():
+  String(Math.random()).slice(2)+"-"+Date.now();localStorage.setItem(k,v);}
+ return v;}catch(e){return "anon";}}
+function myVotes(){try{return JSON.parse(localStorage.getItem("spokenpod_votes")||"{}");}
+ catch(e){return {};}}
+function setMy(p,v){try{var m=myVotes();m[p]=v;
+ localStorage.setItem("spokenpod_votes",JSON.stringify(m));}catch(e){}}
+function score(el,u,d){var s=u-d;el.textContent=(s>0?"+":"")+s;}
+function mark(w,v){var up=w.querySelector(".v-up"),dn=w.querySelector(".v-dn");
+ if(up)up.classList.toggle("on",v===1);if(dn)dn.classList.toggle("on",v===-1);}
+function hideSocial(){all(".vote,details.cmts").forEach(function(n){n.style.display="none";});}
+function loadCounts(){
+ if(!all(".vote").length&&!all("details.cmts").length)return;
+ fetch(API+"/votes").then(function(r){if(!r.ok)throw 0;return r.json();})
+ .then(function(m){
+  all(".vote").forEach(function(w){var c=m[w.getAttribute("data-pid")]||[0,0,0];
+   score(w.querySelector(".v-n"),c[0],c[1]);});
+  all("details.cmts").forEach(function(w){var c=m[w.getAttribute("data-pid")]||[0,0,0];
+   w.querySelector(".c-n").textContent="("+c[2]+")";});
+  var mv=myVotes();
+  all(".vote").forEach(function(w){mark(w,mv[w.getAttribute("data-pid")]||0);});
+ }).catch(hideSocial);}
+function vote(w,val){var p=w.getAttribute("data-pid");
+ var next=(myVotes()[p]||0)===val?0:val;
+ fetch(API+"/vote",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({pid:+p,client:cid(),value:next})})
+ .then(function(r){if(!r.ok)throw 0;return r.json();})
+ .then(function(j){setMy(p,next);mark(w,next);
+  score(w.querySelector(".v-n"),j.up,j.down);})
+ .catch(function(){});}
+all(".vote").forEach(function(w){
+ w.querySelector(".v-up").addEventListener("click",function(){vote(w,1);});
+ w.querySelector(".v-dn").addEventListener("click",function(){vote(w,-1);});});
+function renderComments(list,arr){
+ list.textContent="";
+ if(!arr.length){list.textContent="No comments yet.";return;}
+ arr.forEach(function(c){
+  var d=document.createElement("div");d.className="c-item";
+  var b=document.createElement("b");b.textContent=c.name;
+  var s=document.createElement("span");s.className="c-at";
+  s.textContent=" "+String(c.at||"").slice(0,10);
+  var p=document.createElement("p");p.textContent=c.body;
+  d.appendChild(b);d.appendChild(s);d.appendChild(p);list.appendChild(d);});}
+all("details.cmts").forEach(function(w){
+ var p=w.getAttribute("data-pid"),loaded=false;
+ function load(){fetch(API+"/comments/"+p)
+  .then(function(r){if(!r.ok)throw 0;return r.json();})
+  .then(function(a){renderComments(w.querySelector(".c-list"),a);})
+  .catch(function(){});}
+ w.addEventListener("toggle",function(){if(w.open&&!loaded){loaded=true;load();}});
+ var f=w.querySelector("form");
+ if(f)f.addEventListener("submit",function(ev){ev.preventDefault();
+  var msg=f.querySelector(".c-msg");msg.textContent="…";
+  fetch(API+"/comment",{method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({pid:+p,name:fv(f,"name"),body:fv(f,"body"),
+    website:fv(f,"website"),t:LOAD})})
+  .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});})
+  .then(function(x){
+   if(!x.ok){msg.textContent=x.j&&x.j.error?x.j.error:"Rejected";return;}
+   var vis=x.j.status==="visible";
+   msg.textContent=vis?"Posted.":"Held for moderation.";
+   f.querySelector('[name="body"]').value="";
+   if(vis)load();})
+  .catch(function(){msg.textContent="Network error.";});});});
+all("article[data-chapters]").forEach(function(art){
+ var chs;try{chs=JSON.parse(art.getAttribute("data-chapters"));}catch(e){return;}
+ var au=art.querySelector("audio"),img=art.querySelector(".slides img"),
+  cap=art.querySelector(".slides figcaption"),ln=art.querySelector(".slides a");
+ if(!au||!img||!chs||!chs.length)return;
+ var cur=0;
+ function show(i){cur=i;img.src=chs[i].s;
+  if(cap)cap.textContent=chs[i].c||"";if(ln&&chs[i].p)ln.href=chs[i].p;}
+ au.addEventListener("timeupdate",function(){
+  var t=au.currentTime,i=0,k;
+  for(k=0;k<chs.length;k++){if(chs[k].t<=t)i=k;}
+  if(i!==cur)show(i);});});
+loadCounts();
+})();
+"""
+
+JS_ARCHIVE = """
+(function(){
+"use strict";
+var API=(document.body.getAttribute("data-api")||"api").replace(/\\/$/,"");
+var SOCIAL=document.body.getAttribute("data-social")==="1";
+var EPS=[],VOTES={},CAP=1000;
+function $(s){return document.querySelector(s);}
+function all(s){return Array.prototype.slice.call(document.querySelectorAll(s));}
+function pad(n){return (n<10?"0":"")+n;}
+function hmsf(x){x=Math.round(x||0);
+ return ((x/3600)|0)+":"+pad(((x%3600)/60)|0)+":"+pad(x%60);}
+function sc(id){var v=VOTES[id]||[0,0,0];return v[0]-v[1];}
+var CLASSES=["FA","FL","A","GA","B","C","Start","Stub"];
+function clsKey(c){return CLASSES.indexOf(c)>=0?c:"?";}
+function apply(){
+ var q=($("#q").value||"").toLowerCase(),
+  rd=($("#reader").value||"").toLowerCase(),
+  dmin=(+$("#dmin").value||0)*60,dmax=(+$("#dmax").value||0)*60,
+  rmin=+$("#rmin").value||0,rmax=+$("#rmax").value||0,
+  pmin=$("#pmin").value,pmax=$("#pmax").value,
+  smin=$("#smin").value,sort=$("#sort").value;
+ var on={},any=false;
+ all(".classes input").forEach(function(c){on[c.value]=c.checked;
+  if(c.checked)any=true;});
+ var rows=EPS.filter(function(e){
+  if(q&&(e.t+" "+e.rd).toLowerCase().indexOf(q)<0)return false;
+  if(rd&&e.rd.toLowerCase().indexOf(rd)<0)return false;
+  if(any&&!on[clsKey(e.cls||"?")])return false;
+  if(dmin&&e.dur<dmin)return false;
+  if(dmax&&e.dur>dmax)return false;
+  var ry=+String(e.rec||"").slice(0,4);
+  if(rmin&&(!ry||ry<rmin))return false;
+  if(rmax&&(!ry||ry>rmax))return false;
+  if(pmin&&e.pub<pmin)return false;
+  if(pmax&&e.pub>pmax)return false;
+  if(smin!==""&&sc(e.id)<+smin)return false;
+  return true;});
+ var cmp={
+  "pub-desc":function(a,b){return a.pub<b.pub?1:-1;},
+  "pub-asc":function(a,b){return a.pub>b.pub?1:-1;},
+  "rec-desc":function(a,b){return (a.rec||"0")<(b.rec||"0")?1:-1;},
+  "rec-asc":function(a,b){return (a.rec||"9")>(b.rec||"9")?1:-1;},
+  "dur-desc":function(a,b){return b.dur-a.dur;},
+  "dur-asc":function(a,b){return a.dur-b.dur;},
+  "score-desc":function(a,b){return sc(b.id)-sc(a.id);},
+  "title":function(a,b){return a.t.localeCompare(b.t);}}[sort];
+ if(cmp)rows.sort(cmp);
+ var out=$("#results");out.textContent="";
+ rows.slice(0,CAP).forEach(function(e){
+  var li=document.createElement("li");
+  function span(cls,txt){var s=document.createElement("span");
+   s.className=cls;s.textContent=txt;li.appendChild(s);}
+  span("d",e.pub);
+  var a=document.createElement("a");a.className="tt";a.textContent=e.t;
+  a.href=e.article||e.mp3;a.rel="noopener";li.appendChild(a);
+  if(e.cls)span("badge",e.cls);
+  if(e.rd)span("rd",e.rd);
+  span("t",hmsf(e.dur));
+  if(SOCIAL){var s=sc(e.id);span("sc",(s>0?"+":"")+s);}
+  var dl=document.createElement("a");dl.textContent="MP3";dl.href=e.mp3;
+  li.appendChild(dl);
+  out.appendChild(li);});
+ $("#count").textContent=rows.length+" episode(s)"+
+  (rows.length>CAP?" — showing first "+CAP+", narrow the filters":"");}
+var deb;function bump(){clearTimeout(deb);deb=setTimeout(apply,150);}
+function wire(){all(".controls input,.controls select").forEach(function(el){
+ el.addEventListener("input",bump);el.addEventListener("change",bump);});}
+fetch("episodes.json").then(function(r){return r.json();}).then(function(d){
+ EPS=d;
+ var readers={},dl=$("#readers");
+ d.forEach(function(e){if(e.rd)readers[e.rd]=1;});
+ Object.keys(readers).sort().forEach(function(r){
+  var o=document.createElement("option");o.value=r;dl.appendChild(o);});
+ wire();apply();
+ if(SOCIAL)fetch(API+"/votes").then(function(r){if(!r.ok)throw 0;return r.json();})
+  .then(function(v){VOTES=v;apply();}).catch(function(){});
+}).catch(function(){$("#count").textContent="Could not load episodes.json";});
+})();
+"""
+
+
+def _page(cfg: Config, title: str, body: str, script: str = "") -> bytes:
+    e = html.escape
+    social = "1" if cfg.social_enabled else "0"
+    js = ("<script>%s</script>" % script) if script else ""
+    doc = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+           "<title>%s</title>"
+           "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"%s\" href=\"%s\">"
+           "<style>%s</style></head>"
+           "<body data-api=\"%s\" data-social=\"%s\"><main>%s</main>%s</body></html>"
+           % (e(title), e(cfg.title), e(cfg.feed_url), SITE_CSS,
+              e(cfg.social_api_base), social, body, js))
+    return doc.encode("utf-8")
+
+
+def _masthead(cfg: Config, total: int) -> str:
+    e = html.escape
+    sub = ("<p class=\"tagline\">%s</p>" % e(cfg.subtitle)) if cfg.subtitle else ""
+    return ("<header class=\"masthead\"><h1>%s</h1>%s"
+            "<p>%s</p>"
+            "<div class=\"feedbox\"><b>Subscribe: paste this feed into any podcast app</b>"
+            "%s</div>"
+            "<p class=\"srclinks\"><a href=\"archive.html\">Archive &amp; search "
+            "(%d episodes)</a> <a href=\"feed.xml\">RSS</a></p></header>"
+            % (e(cfg.title), sub, e(cfg.description), e(cfg.feed_url), total))
+
+
+def _entry_media(cfg: Config, r: sqlite3.Row, e) -> Tuple[str, str]:
+    """Returns (data-chapters attribute, media HTML) for an episode entry."""
+    chapters = build_chapter_list(cfg, r)
+    if chapters:
+        client = [{"t": round(c["start"], 1), "s": e(c["img"]),
+                   "c": c["title"], "p": c["page"]} for c in chapters]
+        attr = " data-chapters=\"%s\"" % e(json.dumps(client, ensure_ascii=False))
+        first = chapters[0]
+        media = ("<figure class=\"slides\"><a href=\"%s\" rel=\"noopener\">"
+                 "<img src=\"%s\" alt=\"\" loading=\"lazy\"></a>"
+                 "<figcaption>%s</figcaption></figure>"
+                 % (e(first["page"]), e(first["img"]), e(first["title"])))
+        return attr, media
+    if r["has_art"]:
+        return "", ("<img class=\"thumb\" src=\"art/episodes/%d.jpg\" alt=\"\""
+                    " loading=\"lazy\">" % r["pageid"])
+    return "", ""
+
+
+def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
+    e = html.escape
+    all_rows = published_rows(cfg, conn)
+    latest = all_rows[:50]
+
+    entries = []
+    for r in latest:
+        title = r["episode_title"] or fallback_title(r["commons_title"])
+        audio_href = "audio/" + quote(r["mp3_file"])
+        headlink = r["article_url"] or r["desc_url"] or audio_href
+        chapters_attr, media = _entry_media(cfg, r, e)
+        badge = ("<span class=\"badge\">%s</span>" % e(r["article_class"])) \
+            if r["article_class"] else ""
+        meta = "%sread by <b>%s</b> · recorded %s · %s · %.1f MB" % (
+            badge, e(r["artist"] or "a volunteer"), e(recorded_when(r)),
+            hms(float(r["duration_s"] or 0)), (r["mp3_bytes"] or 0) / 1048576.0)
+        summary = ("<p>%s</p>" % e(truncate(r["summary"], 420))) if r["summary"] else ""
+        links = ["<a href=\"%s\">MP3</a>" % e(audio_href)]
+        if r["rev_url"]:
+            links.append("<a href=\"%s\">Article as recorded</a>" % e(r["rev_url"]))
+        if r["article_url"]:
+            links.append("<a href=\"%s\">Article today</a>" % e(r["article_url"]))
+        if r["desc_url"]:
+            links.append("<a href=\"%s\">Recording on Commons</a>" % e(r["desc_url"]))
+        if r["license_url"]:
+            links.append("<a href=\"%s\">%s</a>"
+                         % (e(r["license_url"]), e(r["license_name"] or "License")))
+        elif r["license_name"]:
+            links.append(e(r["license_name"]))
+        social = ""
+        if cfg.social_enabled:
+            social = (
+                "<p><span class=\"vote\" data-pid=\"%d\">"
+                "<button type=\"button\" class=\"v-up\" aria-label=\"Like\">&#9650;</button>"
+                "<span class=\"v-n\">·</span>"
+                "<button type=\"button\" class=\"v-dn\" aria-label=\"Dislike\">&#9660;</button>"
+                "</span></p>"
+                "<details class=\"cmts\" data-pid=\"%d\"><summary>Comments "
+                "<span class=\"c-n\"></span></summary><div class=\"c-list\"></div>"
+                "<form class=\"c-form\">"
+                "<input type=\"text\" name=\"name\" maxlength=\"40\" placeholder=\"Name\" required>"
+                "<textarea name=\"body\" maxlength=\"2000\" required "
+                "placeholder=\"Comment (no links)\"></textarea>"
+                "<input class=\"hp\" type=\"text\" name=\"website\" tabindex=\"-1\""
+                " autocomplete=\"off\">"
+                "<button>Post</button> <span class=\"c-msg\"></span>"
+                "</form></details>" % (r["pageid"], r["pageid"]))
+        entries.append(
+            "<article class=\"ep\" id=\"ep-%d\"%s><h2><a href=\"%s\">%s</a></h2>"
+            "<p class=\"entryline\">%s</p>%s"
+            "<audio controls preload=\"none\" src=\"%s\"></audio>"
+            "%s<p class=\"srclinks\">%s</p>%s</article>"
+            % (r["pageid"], chapters_attr, e(headlink), e(title), meta, media,
+               e(audio_href), summary, " ".join(links), social))
+
+    disclaimer = ("<p>An independent community project, not affiliated with or "
+                  "endorsed by the Wikimedia Foundation. Recordings are the work "
+                  "of their credited readers, redistributed under their original "
+                  "free licenses; article images come from Wikimedia Commons.</p>") \
+        if cfg.disclaimer else ""
+    footer = ("<footer>%s<p>Generated by spokenpod/%s.</p></footer>"
+              % (disclaimer, VERSION))
+
+    index_body = _masthead(cfg, len(all_rows)) + "".join(entries) + footer
+    atomic_write_bytes(os.path.join(cfg.web_dir, "index.html"),
+                       _page(cfg, cfg.title, index_body, JS_INDEX))
+
+    controls = (
+        "<div class=\"controls\">"
+        "<span><label for=\"q\">Search</label>"
+        "<input id=\"q\" type=\"search\" placeholder=\"Title or reader\"></span>"
+        "<span><label for=\"reader\">Reader</label>"
+        "<input id=\"reader\" list=\"readers\" placeholder=\"Any\">"
+        "<datalist id=\"readers\"></datalist></span>"
+        "<span><label>Length (minutes)</label><span class=\"pair\">"
+        "<input id=\"dmin\" type=\"number\" min=\"0\" placeholder=\"min\">"
+        "<input id=\"dmax\" type=\"number\" min=\"0\" placeholder=\"max\"></span></span>"
+        "<span><label>Recorded (year)</label><span class=\"pair\">"
+        "<input id=\"rmin\" type=\"number\" placeholder=\"2004\">"
+        "<input id=\"rmax\" type=\"number\" placeholder=\"2026\"></span></span>"
+        "<span><label>Published</label><span class=\"pair\">"
+        "<input id=\"pmin\" type=\"date\"><input id=\"pmax\" type=\"date\"></span></span>"
+        "<span><label for=\"smin\">Min score</label>"
+        "<input id=\"smin\" type=\"number\" placeholder=\"any\"></span>"
+        "<span><label for=\"sort\">Sort</label><select id=\"sort\">"
+        "<option value=\"pub-desc\">Newest published</option>"
+        "<option value=\"pub-asc\">Oldest published</option>"
+        "<option value=\"rec-desc\">Newest recording</option>"
+        "<option value=\"rec-asc\">Oldest recording</option>"
+        "<option value=\"dur-desc\">Longest</option>"
+        "<option value=\"dur-asc\">Shortest</option>"
+        "<option value=\"score-desc\">Highest score</option>"
+        "<option value=\"title\">Title A–Z</option></select></span>"
+        "<span class=\"classes\"><label>Article rating (current)</label>"
+        + "".join("<label><input type=\"checkbox\" value=\"%s\"> %s</label>"
+                  % (c, c) for c in
+                  ["FA", "FL", "A", "GA", "B", "C", "Start", "Stub", "?"])
+        + "</span><span id=\"count\">Loading…</span></div>")
+    arch_body = (_masthead(cfg, len(all_rows)) + controls
+                 + "<noscript><p>The search page needs JavaScript; the RSS feed"
+                   " and index carry everything.</p></noscript>"
+                 + "<ul class=\"arch\" id=\"results\"></ul>" + footer)
+    atomic_write_bytes(os.path.join(cfg.web_dir, "archive.html"),
+                       _page(cfg, cfg.title + " — archive & search",
+                             arch_body, JS_ARCHIVE))
+
+    episodes = []
+    for r in all_rows:
+        try:
+            imgs = json.loads(r["images_json"] or "[]")
+        except (ValueError, TypeError):
+            imgs = []
+        episodes.append({
+            "id": r["pageid"],
+            "t": r["episode_title"] or fallback_title(r["commons_title"]),
+            "rd": r["artist"] or "",
+            "cls": r["article_class"] or "",
+            "dur": int(float(r["duration_s"] or 0)),
+            "rec": (r["first_upload_ts"] or r["upload_ts"] or "")[:10],
+            "pub": (r["published_at"] or "")[:10],
+            "mp3": "audio/" + quote(r["mp3_file"]),
+            "art": int(bool(r["has_art"])),
+            "img": imgs[0]["img"] if imgs else "",
+            "ni": len(imgs),
+            "article": r["article_url"] or "",
+            "rev": r["rev_url"] or "",
+            "sum": truncate(r["summary"] or "", 180)})
+    atomic_write_bytes(os.path.join(cfg.web_dir, "episodes.json"),
+                       json.dumps(episodes, ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8"))
+    log.info("wrote index.html (%d shown), archive.html + episodes.json (%d total)",
+             len(latest), len(all_rows))
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def setup_logging(cfg: Optional[Config], verbose: bool) -> None:
+    log.setLevel(logging.DEBUG)
+    stream = logging.StreamHandler()
+    stream.setLevel(logging.DEBUG if verbose else logging.INFO)
+    stream.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    log.addHandler(stream)
+    if cfg is not None:
+        os.makedirs(cfg.data_dir, exist_ok=True)
+        fileh = RotatingFileHandler(cfg.log_path, maxBytes=1_000_000, backupCount=3)
+        fileh.setLevel(logging.INFO)
+        fileh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(fileh)
+
+
+def acquire_lock(cfg: Config):
+    import fcntl
+    fh = open(cfg.lock_path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise FatalError("another spokenpod run holds the lock (%s)" % cfg.lock_path)
+    return fh  # keep the handle alive for the process lifetime
+
+
+def check_environment(cfg: Config) -> None:
+    missing = [t for t in ("ffmpeg", "ffprobe") if shutil.which(t) is None]
+    if missing:
+        raise FatalError("missing tools: %s (apt install ffmpeg)" % ", ".join(missing))
+    if cfg.img_enabled and cfg.embed_id3 and not HAVE_MUTAGEN:
+        log.warning("python3-mutagen not installed: chapter images will appear on "
+                    "the site and in chapters JSON, but will not be embedded in "
+                    "the MP3s (apt install python3-mutagen)")
+    artwork = os.path.join(cfg.web_dir, cfg.artwork_file)
+    if not os.path.isfile(artwork):
+        log.warning("cover art not found at %s -- the feed will reference it anyway; "
+                    "Apple/Spotify require square art 1400-3000 px before submission",
+                    artwork)
+
+
+def cmd_init(cfg: Config) -> int:
+    cfg.ensure_dirs()
+    conn = db_connect(cfg)
+    get_epoch(cfg, conn)
+    log.info("initialized: db=%s web=%s", cfg.db_path, cfg.web_dir)
+    log.info("next: put square cover art at %s, then run `spokenpod.py run`",
+             os.path.join(cfg.web_dir, cfg.artwork_file))
+    return 0
+
+
+def cmd_scan(cfg: Config) -> int:
+    cfg.ensure_dirs()
+    conn = db_connect(cfg)
+    session = build_session(cfg)
+    scan_categories(cfg, session, conn)
+    return 0
+
+
+def cmd_run(cfg: Config) -> int:
+    cfg.ensure_dirs()
+    lock = acquire_lock(cfg)  # noqa: F841 (held until exit)
+    check_environment(cfg)
+    conn = db_connect(cfg)
+    session = build_session(cfg)
+    scan_categories(cfg, session, conn)
+    stats = select_and_publish(cfg, session, conn)
+    render_chapters(cfg, conn)
+    render_feed(cfg, conn)
+    render_site(cfg, conn)
+    log.info("run complete: %d new-upload, %d archive published, %d failed",
+             stats["new_published"], stats["archive_published"], stats["failed"])
+    return 0
+
+
+def cmd_rebuild(cfg: Config) -> int:
+    cfg.ensure_dirs()
+    conn = db_connect(cfg)
+    render_chapters(cfg, conn)
+    render_feed(cfg, conn)
+    render_site(cfg, conn)
+    return 0
+
+
+def cmd_status(cfg: Config) -> int:
+    conn = db_connect(cfg)
+    print("spokenpod status")
+    for row in conn.execute("SELECT status, COUNT(*) n FROM episodes GROUP BY status"):
+        print("  %-11s %5d" % (row["status"], row["n"]))
+    with_images = conn.execute(
+        "SELECT COUNT(*) n FROM episodes WHERE status=? AND images_json IS NOT NULL",
+        (ST_PUBLISHED,)).fetchone()["n"]
+    if with_images:
+        print("  published with images: %d" % with_images)
+    pend = conn.execute(
+        "SELECT COUNT(*) n FROM episodes WHERE status IN (?,?) AND is_new_upload=0",
+        (ST_DISCOVERED, ST_ERROR)).fetchone()["n"]
+    if pend:
+        years = pend / max(1, cfg.drip_per_day) / 365.25
+        print("  archive backlog: %d (~%.1f years at %d/day)"
+              % (pend, years, cfg.drip_per_day))
+    print("  published today (UTC): %d archive + %d new" % (
+        archive_published_today(conn),
+        conn.execute("SELECT COUNT(*) n FROM episodes WHERE is_new_upload=1 AND"
+                     " published_at IS NOT NULL AND date(published_at)=date('now')"
+                     ).fetchone()["n"]))
+    print("\n  next 5 in the drip:")
+    for row in conn.execute(
+            "SELECT commons_title FROM episodes WHERE is_new_upload=0 AND status"
+            " IN (?,?) AND attempts < ? ORDER BY drip_rank ASC LIMIT 5",
+            (ST_DISCOVERED, ST_ERROR, cfg.max_attempts)):
+        print("   ", row["commons_title"])
+    errs = conn.execute(
+        "SELECT commons_title, last_error FROM episodes WHERE status=? AND"
+        " attempts >= ? LIMIT 5", (ST_ERROR, cfg.max_attempts)).fetchall()
+    if errs:
+        print("\n  exhausted retries:")
+        for row in errs:
+            print("    %s -- %s" % (row["commons_title"], (row["last_error"] or "")[:80]))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Self-test (offline; run on latrian after install as a smoke check)
+# --------------------------------------------------------------------------
+
+FIXTURE_HTML = """
+<figure typeof="mw:File/Thumb"><a href="/wiki/File:Lead_photo.jpg"><img
+ src="//upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Lead_photo.jpg/220px-Lead_photo.jpg"
+ width="220" height="165"></a><figcaption>The lead image<sup>[1]</sup></figcaption></figure>
+<td><a href="/wiki/File:Infobox%20pic.png" class="mw-file-description"><img
+ src="//upload.wikimedia.org/wikipedia/commons/thumb/c/cd/Infobox_pic.png/250px-Infobox_pic.png"
+ width="250" height="300"></a></td>
+<span><a href="/wiki/File:Tiny_icon.svg"><img
+ src="//upload.wikimedia.org/wikipedia/commons/thumb/x/xx/Tiny_icon.svg/20px-Tiny_icon.svg.png"
+ width="20" height="20"></a></span>
+<a href="/wiki/File:Fair_use_cover.jpg"><img
+ src="//upload.wikimedia.org/wikipedia/en/thumb/f/ff/Fair_use_cover.jpg/220px-Fair_use_cover.jpg"
+ width="220" height="220"></a>
+<div class="thumb tright"><div class="thumbinner"><a href="/wiki/File:Legacy_thumb.jpg"
+ class="image"><img
+ src="//upload.wikimedia.org/wikipedia/commons/thumb/l/ll/Legacy_thumb.jpg/180px-Legacy_thumb.jpg"
+ width="180" height="120"></a><div class="thumbcaption"><div class="magnify"></div>
+ Old-style caption</div></div></div>
+<a href="/wiki/File:Lead_photo.jpg"><img
+ src="//upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Lead_photo.jpg/120px-Lead_photo.jpg"
+ width="120" height="90"></a>
+"""
+
+
+def _selftest_config(tmp: str) -> "Config":
+    path = os.path.join(tmp, "config.ini")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(
+            "[show]\ntitle = Selftest Show\ndescription = d\nauthor = a\n"
+            "owner_email = a@example.test\nbase_url = https://example.test/podcast\n"
+            "category = Society & Culture\n"
+            "[source]\ncontact = a@example.test\n"
+            "[pipeline]\ndrip_per_day = 2\n"
+            "[paths]\ndata_dir = %s\nweb_dir = %s\n"
+            % (os.path.join(tmp, "data"), os.path.join(tmp, "web")))
+    return Config(path)
+
+
+_JPEG_STUB = (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + b"\x00" * 64 + b"\xff\xd9")
+
+
+def _fake_episode(conn: sqlite3.Connection, cfg: "Config", pid: int, title: str,
+                  published: bool, with_file: bool, images: int = 0,
+                  **kw: Any) -> None:
+    now = iso(utcnow())
+    mp3 = None
+    if with_file:
+        mp3 = "%d-%s.mp3" % (pid, slugify(title))
+        with open(os.path.join(cfg.audio_dir, mp3), "wb") as fh:
+            fh.write(b"\x00" * 128)
+    imgs_json = None
+    has_art = 0
+    if images:
+        imgs = []
+        for i in range(images):
+            rel = "chapters/img/%d-%02d.jpg" % (pid, i)
+            with open(os.path.join(cfg.web_dir, rel), "wb") as fh:
+                fh.write(_JPEG_STUB)
+            imgs.append({"file": "File:Img %d %d.jpg" % (pid, i),
+                         "page": "https://commons.wikimedia.org/wiki/File:Img_%d_%d.jpg"
+                                 % (pid, i),
+                         "img": rel, "cap": "Cap one" if i == 0 else ""})
+        with open(os.path.join(cfg.ep_art_dir, "%d.jpg" % pid), "wb") as fh:
+            fh.write(_JPEG_STUB)
+        imgs_json = json.dumps(imgs)
+        has_art = 1
+    with conn:
+        conn.execute(
+            "INSERT INTO episodes (pageid, commons_title, cm_timestamp, is_new_upload,"
+            " drip_rank, status, episode_title, artist, license_name, summary,"
+            " article_class, first_upload_ts, images_json, has_art,"
+            " mp3_file, mp3_bytes, duration_s, published_at, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pid, "File:%s.ogg" % title, now, kw.get("is_new", 0),
+             kw.get("rank", random.random()),
+             ST_PUBLISHED if published else ST_DISCOVERED,
+             title, kw.get("artist", "Reader"), "CC BY-SA 4.0",
+             kw.get("summary", "A summary."), kw.get("cls", ""),
+             now, imgs_json, has_art,
+             mp3, 128 if with_file else None,
+             61.0 if with_file else None, now if published else None, now, now))
+
+
+def cmd_selftest() -> int:
+    results: List[Tuple[str, Optional[str]]] = []
+
+    def check(name: str, fn) -> None:
+        try:
+            fn()
+            results.append((name, None))
+        except Exception as exc:  # noqa: BLE001 - report everything
+            results.append((name, "%s: %s" % (type(exc).__name__, exc)))
+
+    tmp = tempfile.mkdtemp(prefix="spokenpod-selftest-")
+    have_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+    def t_slugify():
+        ensure(slugify("Elizabeth Needham") == "elizabeth-needham", "basic slug")
+        ensure(slugify("../../etc/passwd") == "etc-passwd", "traversal neutralized")
+        ensure("/" not in slugify("a/b\\c..d") and ".." not in slugify("a/b\\c..d"),
+               "no separators survive")
+        ensure(slugify("Ĉu vi paròlas Ésperanton?") == "cu-vi-parolas-esperanton",
+               "unicode folded")
+        ensure(slugify("💿💿💿") == "episode", "non-ascii-only falls back")
+
+    def t_text_helpers():
+        ensure(hms(3671) == "1:01:11", "hms")
+        ensure(strip_html("<a href='x'>Jane &amp; Joe</a>") == "Jane & Joe", "strip_html")
+        ensure(fallback_title("File:En-Elizabeth Needham-article.oga")
+               == "Elizabeth Needham", "fallback title")
+        ensure(truncate("word " * 100, 30).endswith("…"), "truncate marks cuts")
+
+    def t_contracts():
+        try:
+            require(False, "boom")
+            raise AssertionError("require did not raise")
+        except ContractViolation:
+            pass
+
+    def t_class_rank():
+        ensure(best_class({"MILHIST": {"class": "GA"}, "Bio": {"class": "FA"}}) == "FA",
+               "FA outranks GA")
+        ensure(best_class({"A": {"class": "Start"}, "B": {"class": "B"}}) == "B",
+               "B outranks Start")
+        ensure(best_class({}) == "" and best_class(None) == "", "empty is empty")
+
+    def t_extractor():
+        out = extract_article_images(FIXTURE_HTML, min_px=100, max_n=12)
+        files = [o["file"] for o in out]
+        ensure(files == ["File:Lead photo.jpg", "File:Infobox pic.png",
+                         "File:Legacy thumb.jpg"],
+               "order + filters (icons, fair-use, dupes): got %r" % files)
+        ensure(out[0]["cap"] == "The lead image", "figcaption text, footnote stripped")
+        ensure(out[2]["cap"] == "Old-style caption", "legacy thumbcaption text")
+        ensure(all(o["src"].startswith("https://upload.wikimedia.org/wikipedia/commons/")
+                   for o in out), "commons-only sources")
+        ensure(extract_article_images(FIXTURE_HTML, 100, 2)[1]["file"]
+               == "File:Infobox pic.png", "max_n cap respected")
+
+    def t_config_validation():
+        bad = os.path.join(tmp, "bad.ini")
+        with open(bad, "w") as fh:
+            fh.write("[show]\ntitle=t\ndescription=d\nauthor=a\n"
+                     "owner_email=nope\nbase_url=http://insecure\n"
+                     "enclosure_prefix=ftp://x\n"
+                     "[source]\ncontact=\n[social]\nmoderation=maybe\n"
+                     "[paths]\ndata_dir=rel\nweb_dir=/w\n")
+        try:
+            Config(bad)
+            raise AssertionError("bad config accepted")
+        except FatalError as exc:
+            for needle in ("https://", "owner_email", "contact", "absolute",
+                           "enclosure_prefix", "moderation"):
+                ensure(needle in str(exc), "reports problem: " + needle)
+
+    cfg_holder: Dict[str, Any] = {}
+
+    def t_db_and_drip():
+        cfg = _selftest_config(tmp)
+        cfg.ensure_dirs()
+        cfg_holder["cfg"] = cfg
+        conn = db_connect(cfg)
+        cfg_holder["conn"] = conn
+        for i, rank in enumerate([0.4, 0.1, 0.9, 0.2], start=1):
+            _fake_episode(conn, cfg, i, "Archive %d" % i, published=False,
+                          with_file=False, rank=rank)
+        _fake_episode(conn, cfg, 99, "Fresh Upload", published=False,
+                      with_file=False, is_new=1)
+        ensure(pick_new_uploads(cfg, conn) == [99], "new upload selected first")
+        ensure(pick_archive_candidates(cfg, conn, 2) == [2, 4],
+               "drip follows stable random rank")
+        ensure(archive_published_today(conn) == 0, "quota starts empty")
+        with conn:
+            conn.execute("UPDATE episodes SET status=?, published_at=? WHERE pageid=2",
+                         (ST_PUBLISHED, iso(utcnow())))
+        ensure(archive_published_today(conn) == 1, "today's publishes counted")
+        ensure(max(0, cfg.drip_per_day - archive_published_today(conn)) == 1,
+               "idempotent top-up quota")
+        with conn:  # pageid 2 has no mp3 file; put it back so later tests are clean
+            conn.execute("UPDATE episodes SET status=?, published_at=NULL"
+                         " WHERE pageid=2", (ST_DISCOVERED,))
+
+    def t_transcode_roundtrip():
+        cfg = cfg_holder["cfg"]
+        tone = os.path.join(tmp, "tone.ogg")
+        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                        "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                        "-ac", "1", tone], check=True, timeout=120)
+        fname, size, dur = transcode(cfg, 4242, "Tone; `$(echo pwned)` — test",
+                                     "Reader", tone)
+        ensure(os.path.isfile(os.path.join(cfg.audio_dir, fname)), "mp3 written")
+        ensure(1.5 <= dur <= 3.5, "duration ~2s, got %.2f" % dur)
+        ensure(size > 1000, "mp3 non-trivial")
+        ensure(re.fullmatch(r"4242-[a-z0-9-]+\.mp3", fname), "hostile title sanitized")
+        cfg_holder["tone_mp3"] = os.path.join(cfg.audio_dir, fname)
+
+    def _dims(path: str) -> Tuple[int, int]:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=60)
+        w, h = out.stdout.strip().split(",")
+        return int(w), int(h)
+
+    def t_image_ops():
+        cfg = cfg_holder["cfg"]
+        alpha_png = os.path.join(tmp, "alpha.png")
+        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                        "-y", "-f", "lavfi", "-i",
+                        "color=c=red@0.5:s=300x200,format=rgba",
+                        "-frames:v", "1", alpha_png], check=True, timeout=120)
+        sq = os.path.join(tmp, "sq.jpg")
+        make_square_art(cfg, alpha_png, sq, 640)
+        ensure(_dims(sq) == (640, 640), "square art letterboxed to size")
+        fit = os.path.join(tmp, "fit.jpg")
+        make_fit_image(cfg, alpha_png, fit, 800)
+        ensure(_dims(fit)[0] == 300, "fit never upscales")
+        wide_png = os.path.join(tmp, "wide.png")
+        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                        "-y", "-f", "lavfi", "-i", "color=c=blue:s=1600x400",
+                        "-frames:v", "1", wide_png], check=True, timeout=120)
+        fit2 = os.path.join(tmp, "fit2.jpg")
+        make_fit_image(cfg, wide_png, fit2, 800)
+        ensure(_dims(fit2)[0] == 800, "fit downscales to width")
+
+    def t_chapters():
+        cfg = cfg_holder["cfg"]
+        conn = cfg_holder["conn"]
+        _fake_episode(conn, cfg, 301, "Charts", published=True, with_file=True,
+                      images=3, cls="GA")
+        row = conn.execute("SELECT * FROM episodes WHERE pageid=301").fetchone()
+        chapters = build_chapter_list(cfg, row)
+        ensure(len(chapters) == 3, "one chapter per image")
+        starts = [c["start"] for c in chapters]
+        ensure(starts[0] == 0 and starts == sorted(starts) and starts[2] < 61,
+               "monotonic starts within duration")
+        ensure(chapters[0]["title"] == "Cap one", "caption becomes chapter title")
+        render_chapters(cfg, conn)
+        path = os.path.join(cfg.chapters_dir, "301.json")
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        ensure(data.get("version") == "1.2.0" and len(data["chapters"]) == 3,
+               "chapters JSON shape")
+        ensure(data["chapters"][0]["img"].startswith(
+            "https://example.test/podcast/chapters/img/301-"), "absolute image URLs")
+
+    def t_id3_embed():
+        cfg = cfg_holder["cfg"]
+        conn = cfg_holder["conn"]
+        mp3 = cfg_holder.get("tone_mp3")
+        require(bool(mp3), "transcode test must run first")
+        with conn:
+            conn.execute(
+                "INSERT INTO episodes (pageid, commons_title, drip_rank, status,"
+                " episode_title, images_json, has_art, duration_s,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (4242, "File:Tone.ogg", 0.5, ST_DISCOVERED, "Tone",
+                 conn.execute("SELECT images_json FROM episodes WHERE pageid=301"
+                              ).fetchone()["images_json"],
+                 0, 2.0, iso(utcnow()), iso(utcnow())))
+        row = conn.execute("SELECT * FROM episodes WHERE pageid=4242").fetchone()
+        embed_id3_chapters(cfg, mp3, row)
+        tags = ID3(mp3)
+        chaps = tags.getall("CHAP")
+        ensure(len(chaps) == 3, "3 CHAP frames embedded, got %d" % len(chaps))
+        ensure(len(tags.getall("CTOC")) == 1, "one CTOC frame")
+        ensure(any(f.FrameID == "APIC" for f in chaps[0].sub_frames.values()),
+               "chapter carries an image")
+
+    def t_render_outputs():
+        cfg = cfg_holder["cfg"]
+        conn = cfg_holder["conn"]
+        _fake_episode(conn, cfg, 201, "<script>alert(1)</script> Injection",
+                      published=True, with_file=True, summary="Sum & <b>mary</b>.")
+        _fake_episode(conn, cfg, 202, "Ghost Episode", published=True,
+                      with_file=False)  # published row w/o file must be excluded
+        render_chapters(cfg, conn)
+        feed_path = render_feed(cfg, conn)
+        tree = ET.parse(feed_path)
+        chan = tree.getroot().find("channel")
+        ensure(chan is not None and chan.findtext("title") == "Selftest Show",
+               "channel title present")
+        items = chan.findall("item")
+        titles = [i.findtext("title") for i in items]
+        ensure(all(t != "Ghost Episode" for t in titles),
+               "fileless published row excluded from feed")
+        inj = [i for i in items if "Injection" in (i.findtext("title") or "")]
+        ensure(len(inj) == 1, "injection episode present exactly once")
+        enc = inj[0].find("enclosure")
+        ensure(enc is not None and enc.get("type") == "audio/mpeg"
+               and enc.get("url", "").startswith("https://example.test/podcast/audio/")
+               and int(enc.get("length", "0")) > 0, "enclosure well-formed")
+        ensure(inj[0].findtext("{%s}duration" % ITUNES_NS) == "0:01:01",
+               "itunes:duration formatted")
+        charts = [i for i in items if i.findtext("title") == "Charts"]
+        ensure(len(charts) == 1, "image episode present")
+        art = charts[0].find("{%s}image" % ITUNES_NS)
+        ensure(art is not None and art.get("href", "").endswith("/art/episodes/301.jpg"),
+               "per-episode itunes:image")
+        chel = charts[0].find("{%s}chapters" % PODCAST_NS)
+        ensure(chel is not None and chel.get("type") == "application/json+chapters",
+               "podcast:chapters element")
+        raw = open(feed_path, "rb").read().decode("utf-8")
+        ensure("<script>" not in raw, "feed XML escaped by construction")
+        render_site(cfg, conn)
+        idx = open(os.path.join(cfg.web_dir, "index.html"), encoding="utf-8").read()
+        ensure("&lt;script&gt;" in idx and "<script>alert" not in idx,
+               "HTML output escapes hostile titles")
+        ensure("preload=\"none\"" in idx, "audio never preloads (bandwidth)")
+        ensure("data-chapters=\"" in idx and "&quot;t&quot;" in idx,
+               "slideshow data attribute escaped")
+        ensure("class=\"vote\"" in idx and "class=\"cmts\"" in idx,
+               "social widgets rendered")
+        ensure("data-api=\"api\"" in idx, "api base wired to page")
+        arch = open(os.path.join(cfg.web_dir, "archive.html"), encoding="utf-8").read()
+        for marker in ("id=\"results\"", "id=\"sort\"", "id=\"readers\"",
+                       "id=\"q\"", "value=\"FA\""):
+            ensure(marker in arch, "archive control present: " + marker)
+        eps = json.loads(open(os.path.join(cfg.web_dir, "episodes.json"),
+                              encoding="utf-8").read())
+        by_id = {ep["id"]: ep for ep in eps}
+        ensure(201 in by_id and 301 in by_id and 202 not in by_id,
+               "episodes.json mirrors the on-disk invariant")
+        ensure(by_id[301]["cls"] == "GA" and by_id[301]["ni"] == 3
+               and by_id[301]["img"].startswith("chapters/img/301-"),
+               "episodes.json carries rating and imagery")
+        for key in ("id", "t", "rd", "cls", "dur", "rec", "pub", "mp3", "sum"):
+            ensure(key in by_id[201], "episodes.json key " + key)
+
+    def t_rebuild_deterministic():
+        cfg = cfg_holder["cfg"]
+        conn = cfg_holder["conn"]
+        p = os.path.join(cfg.web_dir, "feed.xml")
+        cj = os.path.join(cfg.chapters_dir, "301.json")
+        render_chapters(cfg, conn)
+        render_feed(cfg, conn)
+        first, first_c = open(p, "rb").read(), open(cj, "rb").read()
+        render_chapters(cfg, conn)
+        render_feed(cfg, conn)
+        ensure(open(p, "rb").read() == first and open(cj, "rb").read() == first_c,
+               "feed + chapters are pure functions of the database")
+
+    check("slugify safety", t_slugify)
+    check("text helpers", t_text_helpers)
+    check("contract helpers", t_contracts)
+    check("class ranking", t_class_rank)
+    check("article image extractor", t_extractor)
+    check("config validation", t_config_validation)
+    check("db + drip quota", t_db_and_drip)
+    if have_ffmpeg:
+        check("ffmpeg transcode roundtrip", t_transcode_roundtrip)
+        check("ffmpeg image ops", t_image_ops)
+    else:
+        results.append(("ffmpeg transcode roundtrip", "SKIPPED: ffmpeg not installed"))
+        results.append(("ffmpeg image ops", "SKIPPED: ffmpeg not installed"))
+    check("chapter building + JSON", t_chapters)
+    if HAVE_MUTAGEN and have_ffmpeg:
+        check("ID3 chapter embedding", t_id3_embed)
+    else:
+        results.append(("ID3 chapter embedding",
+                        "SKIPPED: python3-mutagen not installed"
+                        if not HAVE_MUTAGEN else "SKIPPED: ffmpeg not installed"))
+    check("feed + site rendering", t_render_outputs)
+    check("deterministic rebuild", t_rebuild_deterministic)
+
+    failed = 0
+    for name, err in results:
+        if err is None:
+            print("PASS  %s" % name)
+        elif err.startswith("SKIPPED"):
+            print("SKIP  %s (%s)" % (name, err))
+        else:
+            print("FAIL  %s -- %s" % (name, err))
+            failed += 1
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("%d/%d passed" % (len(results) - failed, len(results)))
+    return 1 if failed else 0
+
+
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="spokenpod",
+        description="Spoken Wikipedia -> podcast feed + site generator")
+    parser.add_argument("--version", action="version", version="spokenpod " + VERSION)
+    parser.add_argument("-c", "--config", default="config.ini",
+                        help="path to config.ini (default: ./config.ini)")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, hlp in [
+            ("init", "create directories, database, and the drip epoch"),
+            ("scan", "scan Commons categories into the catalog (no publishing)"),
+            ("run", "scan + publish today's episodes + render everything"),
+            ("rebuild", "re-render chapters/feed/site/episodes.json from the DB"),
+            ("status", "show catalog counts and the upcoming drip"),
+            ("selftest", "offline smoke test (no network, uses a temp dir)")]:
+        sub.add_parser(name, help=hlp)
+    args = parser.parse_args(argv)
+
+    if args.command == "selftest":
+        setup_logging(None, args.verbose)
+        return cmd_selftest()
+
+    try:
+        cfg = Config(args.config)
+    except FatalError as exc:
+        sys.stderr.write("spokenpod: %s\n" % exc)
+        return 2
+    setup_logging(cfg, args.verbose)
+    try:
+        return {"init": cmd_init, "scan": cmd_scan, "run": cmd_run,
+                "rebuild": cmd_rebuild, "status": cmd_status}[args.command](cfg)
+    except FatalError as exc:
+        log.error("%s", exc)
+        return 2
+    except ContractViolation as exc:
+        log.error("internal invariant broken -- please report: %s", exc)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
