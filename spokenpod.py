@@ -1367,8 +1367,12 @@ def render_feed(cfg: Config, conn: sqlite3.Connection) -> str:
     if cfg.subtitle:
         _sub(ch, "{%s}subtitle" % ITUNES_NS, cfg.subtitle)
     _sub(ch, "{%s}type" % ITUNES_NS, "episodic")
-    _sub(ch, "{%s}guid" % PODCAST_NS,
-         str(uuid.uuid5(PODCAST_GUID_NS, re.sub(r"^https?://", "", cfg.feed_url))))
+    guid = meta_get(conn, "podcast_guid")
+    if not guid:
+        guid = str(uuid.uuid5(PODCAST_GUID_NS,
+                              re.sub(r"^https?://", "", cfg.feed_url)))
+        meta_set(conn, "podcast_guid", guid)
+    _sub(ch, "{%s}guid" % PODCAST_NS, guid)
     if cfg.new_feed_url:
         _sub(ch, "{%s}new-feed-url" % ITUNES_NS, cfg.new_feed_url)
 
