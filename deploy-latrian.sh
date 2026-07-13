@@ -30,7 +30,7 @@ say()  { printf '\n== %s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
-for f in spokenpod.py social_api.py cron-dispatch.sh config.example.ini apache-podcast.conf index.html; do
+for f in spokenpod.py social_api.py cron-dispatch.sh prepare-backlog.sh config.example.ini apache-podcast.conf index.html; do
     [ -f "$HERE/$f" ] || { echo "missing $f next to this script"; exit 1; }
 done
 id "$PIPELINE_USER" >/dev/null 2>&1 || { echo "user $PIPELINE_USER not found; run via sudo from your normal account"; exit 1; }
@@ -45,11 +45,11 @@ echo "ok: python3-requests ffmpeg python3-mutagen mod_wsgi"
 say "2/8 code -> /opt/spokenpod (git-tracked)"
 install -d /opt/spokenpod /etc/spokenpod
 install -m 0755 "$HERE/spokenpod.py" "$HERE/social_api.py" \
-    "$HERE/cron-dispatch.sh" /opt/spokenpod/
+    "$HERE/cron-dispatch.sh" "$HERE/prepare-backlog.sh" /opt/spokenpod/
 if command -v git >/dev/null 2>&1; then
     ( cd /opt/spokenpod
       [ -d .git ] || git init -q
-      git add spokenpod.py social_api.py cron-dispatch.sh
+      git add spokenpod.py social_api.py cron-dispatch.sh prepare-backlog.sh
       git -c user.name=deploy -c user.email=deploy@latrian \
           diff --cached --quiet 2>/dev/null || \
       git -c user.name=deploy -c user.email=deploy@latrian \
@@ -129,15 +129,16 @@ fi
 
 say "8/8 cron (runs as $PIPELINE_USER, one box only, ever)"
 CRON_DISPATCH='17,47 * * * * /opt/spokenpod/cron-dispatch.sh >> /var/lib/spokenpod/cron.out 2>&1'
+PREPARE_REBOOT='@reboot /opt/spokenpod/prepare-backlog.sh >> /var/lib/spokenpod/prepare.out 2>&1'
 TMP_CRON="$(mktemp)"
 crontab -u "$PIPELINE_USER" -l 2>/dev/null \
     | sed -e '/# BEGIN spokenpod/,/# END spokenpod/d' \
           -e '\|/opt/spokenpod/spokenpod.py|d' > "$TMP_CRON" || true
-printf '%s\n%s\n%s\n' '# BEGIN spokenpod' "$CRON_DISPATCH" \
+printf '%s\n%s\n%s\n%s\n' '# BEGIN spokenpod' "$CRON_DISPATCH" "$PREPARE_REBOOT" \
     '# END spokenpod' >> "$TMP_CRON"
 crontab -u "$PIPELINE_USER" "$TMP_CRON"
 rm -f "$TMP_CRON"
-echo "ok: UTC two-hour new-upload refresh + daily two-episode batch installed"
+echo "ok: new-upload refresh, daily duration target, and resumable preparation installed"
 
 cat <<EOF
 

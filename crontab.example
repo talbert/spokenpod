@@ -1,4 +1,5 @@
 # BEGIN spokenpod
 # Debian cron uses the machine timezone. The dispatcher checks UTC explicitly.
 17,47 * * * * /opt/spokenpod/cron-dispatch.sh >> /var/lib/spokenpod/cron.out 2>&1
+@reboot /opt/spokenpod/prepare-backlog.sh >> /var/lib/spokenpod/prepare.out 2>&1
 # END spokenpod

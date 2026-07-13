@@ -29,9 +29,10 @@ event into layer-1 forever. That is the cheapest insurance in the project
   apps never re-download or duplicate across any migration)
 - Time basis: UTC throughout. PureOS/Debian cron does not support per-user
   `CRON_TZ`, so `cron-dispatch.sh` gates execution using `date -u`. The
-  database, quota ledger, status output, feed dates, and file logs use UTC.
+  database, duration ledger, status output, feed dates, and file logs use UTC.
 - Cron: `refresh` every two hours at :17 for new uploads; one archive `run` at
-  15:47 UTC. Current policy is one batch of two archive episodes/day.
+  15:47 UTC. Current policy is at least one episode and about 30 minutes/day,
+  with genuinely new recordings published promptly even above that target.
 - Directories: NOT YET SUBMITTED. When submitted, record here the exact
   URL given to Apple Podcasts Connect and Spotify for Creators. That URL
   becomes the thing layers 1 and 2 protect.
@@ -131,7 +132,7 @@ bundle must be regenerated after every committed production change.
 - Social catalog reads use SQLite's immutable read-only mode so Apache's
   `www-data` process never needs write access to the pipeline's WAL directory.
 - `refresh` publishes new Commons uploads without advancing the archive;
-  one UTC `run` publishes the daily batch of two archive items.
+  one UTC `run` fills the remaining daily duration from privately prepared audio.
 - /opt/spokenpod owned by talbert (bytecode cache, sudo-less commits).
 - podcast:guid pinning (layer 3 above).
 - Masthead pluralization ("1 episode").

@@ -8,10 +8,12 @@ with search, per-episode article imagery, and optional community votes/comments.
 Runs on Debian 11-era Python (3.9+). Dependencies: python3-requests, ffmpeg;
 optional: python3-mutagen (embeds chapter images in MP3s).
 
-Pipeline (one `run`, or a new-upload-only `refresh`):
+Pipeline (`prepare` is private; `run`/`refresh` publish):
     scan      full category scan on Commons -> upsert catalog rows (SQLite)
-    select    all pending genuinely-new uploads + at most `archive_per_run`
-              archive items, without exceeding `drip_per_day` in one UTC day
+    inventory batch Commons duration/size metadata without media downloads
+    prepare   enrich + download + transcode archive audio into private storage
+    select    all genuinely-new uploads immediately; one daily archive batch
+              targets total minutes already published in the current UTC day
     enrich    imageinfo (url/sha1/license/reader/first-upload) + globalusage ->
               article; enwiki extract + quality assessment; the article revision
               current when the recording was first uploaded; that revision's
@@ -26,11 +28,12 @@ Companion: social_api.py (WSGI, mod_wsgi) serves votes + comments; the site
 degrades gracefully when it is absent.
 
 Design contracts (HDZ):
-  * Episode status is one of {discovered, published, error, gone}; `published`
-    implies mp3_file/mp3_bytes/duration_s are set and the file exists on disk.
-  * Archive publishing is idempotent: runs count rows already published today
-    (UTC), cap each invocation, and never exceed the daily quota. `refresh`
-    skips the archive drip entirely while still publishing new uploads.
+  * Episode status is one of {discovered, preparing, prepared, published,
+    error, gone}; `prepared` audio is private and `published` audio exists in
+    the web directory with mp3_file/mp3_bytes/duration_s populated.
+  * Archive publishing is idempotent: runs count seconds already published
+    today (UTC) and fill only the remaining target. `refresh` skips the archive
+    selection entirely while still publishing every new upload.
   * feed.xml, chapters JSON, episodes.json, and the HTML pages derive only
     from database state; a rebuild yields byte-identical output.
   * `assert` is never load-bearing (stripped under -O); require()/ensure()
@@ -49,9 +52,9 @@ Security notes (CSS):
     served from enwiki's local (fair-use) store are excluded by URL path.
 
 Efficiency notes (KGF):
-  * Full category scan is ~6 API requests. Everything expensive (enrichment,
-    page parse, image + audio downloads, transcodes) is O(episodes published
-    today), not O(catalog).
+  * Full category scan is ~6 API requests; inventory uses batches of 50.
+    Backlog transcoding is resumable and low-priority. Publication refreshes
+    current article metadata and historical imagery only for today's episodes.
   * Search is client-side over one cached episodes.json (~2.6k rows), so the
     server stays static files + one tiny WSGI app.
 """
@@ -96,7 +99,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -112,6 +115,8 @@ ET.register_namespace("atom", ATOM_NS)
 ET.register_namespace("podcast", PODCAST_NS)
 
 ST_DISCOVERED = "discovered"
+ST_PREPARING = "preparing"
+ST_PREPARED = "prepared"
 ST_PUBLISHED = "published"
 ST_ERROR = "error"
 ST_GONE = "gone"
@@ -345,12 +350,20 @@ class Config:
         self.enwiki_api = get("source", "enwiki_api", "https://en.wikipedia.org/w/api.php")
 
         # [pipeline]
-        self.drip_per_day = getint("pipeline", "drip_per_day", 1, 0, 100)
-        self.archive_per_run = getint("pipeline", "archive_per_run", 1, 1, 100)
+        self.target_minutes_per_day = getint(
+            "pipeline", "target_minutes_per_day", 30, 1, 1440)
+        self.min_episodes_per_day = getint(
+            "pipeline", "min_episodes_per_day", 1, 0, 100)
+        legacy_max = getint("pipeline", "archive_per_run", 12, 1, 100)
+        self.max_archive_per_day = getint(
+            "pipeline", "max_archive_per_day", legacy_max, 1, 100)
+        self.selection_pool = getint("pipeline", "selection_pool", 40, 1, 200)
+        self.prepare_min_free_gb = getint(
+            "pipeline", "prepare_min_free_gb", 40, 1, 2000)
         self.bitrate_kbps = getint("pipeline", "bitrate_kbps", 96, 32, 320)
         self.mono = getbool("pipeline", "mono", True)
         self.loudnorm = getbool("pipeline", "loudnorm", True)
-        self.max_download_mb = getint("pipeline", "max_download_mb", 600, 1, 5000)
+        self.max_download_mb = getint("pipeline", "max_download_mb", 1000, 1, 5000)
         self.max_attempts = getint("pipeline", "max_attempts", 3, 1, 20)
         self.ffmpeg_timeout = getint("pipeline", "ffmpeg_timeout", 1800, 60, 21600)
         self.feed_max_items = getint("pipeline", "feed_max_items", 0, 0, 100000)
@@ -402,6 +415,12 @@ class Config:
                 problems.append("[pipeline] epoch must be ISO 8601 (e.g. 2026-07-03T00:00:00+00:00)")
         if self.new_feed_url and not self.new_feed_url.startswith("https://"):
             problems.append("[migration] new_feed_url must start with https://")
+        if self.min_episodes_per_day > self.max_archive_per_day:
+            problems.append("[pipeline] min_episodes_per_day cannot exceed "
+                            "max_archive_per_day")
+        if self.selection_pool < self.max_archive_per_day:
+            problems.append("[pipeline] selection_pool must be at least "
+                            "max_archive_per_day")
 
         if problems:
             raise FatalError("config problems:\n  - " + "\n  - ".join(problems))
@@ -414,14 +433,18 @@ class Config:
         self.ep_art_dir = os.path.join(self.web_dir, "art", "episodes")
         self.tmp_dir = os.path.join(self.data_dir, "tmp")
         self.originals_dir = os.path.join(self.data_dir, "originals")
+        self.prepared_dir = os.path.join(self.data_dir, "prepared")
+        self.prepared_audio_dir = os.path.join(self.prepared_dir, "audio")
         self.db_path = os.path.join(self.data_dir, "spokenpod.db")
         self.log_path = os.path.join(self.data_dir, "spokenpod.log")
         self.lock_path = os.path.join(self.data_dir, ".lock")
+        self.prepare_lock_path = os.path.join(self.data_dir, "prepare.lock")
         if not self.social_db:
             self.social_db = os.path.join(self.data_dir, "social", "interactions.db")
 
     def ensure_dirs(self) -> None:
-        for d in (self.data_dir, self.tmp_dir, self.web_dir, self.audio_dir,
+        for d in (self.data_dir, self.tmp_dir, self.prepared_audio_dir,
+                  self.web_dir, self.audio_dir,
                   self.chapters_dir, self.chapters_img_dir, self.ep_art_dir,
                   os.path.join(self.web_dir, os.path.dirname(self.artwork_file) or ".")):
             os.makedirs(d, exist_ok=True)
@@ -445,6 +468,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     last_error      TEXT,
     -- enrichment
     file_url        TEXT, desc_url TEXT, sha1 TEXT, byte_size INTEGER, mime TEXT,
+    source_duration_s REAL,             -- Commons duration from bulk inventory
     upload_ts       TEXT,                   -- latest version's upload time
     first_upload_ts TEXT,                   -- original recording upload time
     uploader        TEXT, artist TEXT,
@@ -458,7 +482,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     episode_title   TEXT,
     -- output
     mp3_file        TEXT, mp3_bytes INTEGER, duration_s REAL,
-    published_at    TEXT,
+    prepared_at     TEXT, published_at TEXT,
     created_at      TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes(status);
@@ -468,11 +492,17 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
 
 def db_connect(cfg: Config) -> sqlite3.Connection:
-    conn = sqlite3.connect(cfg.db_path)
+    conn = sqlite3.connect(cfg.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(episodes)")}
+    for name, decl in (("source_duration_s", "REAL"),
+                       ("prepared_at", "TEXT")):
+        if name not in columns:
+            conn.execute("ALTER TABLE episodes ADD COLUMN %s %s" % (name, decl))
     return conn
 
 
@@ -621,6 +651,76 @@ def scan_categories(cfg: Config, session: requests.Session,
     log.info("scan complete: %d file(s) in category set, %d newly discovered",
              len(set(seen)), new_rows)
     return len(set(seen)), new_rows
+
+
+def apply_inventory_pages(conn: sqlite3.Connection,
+                          pages: Iterable[Dict[str, Any]]) -> Tuple[int, int]:
+    """Persist Commons timed-media facts. Returns (updated, unavailable)."""
+    updated = 0
+    unavailable = 0
+    now = iso(utcnow())
+    with conn:
+        for page in pages:
+            infos = page.get("videoinfo") or []
+            if page.get("missing") or not infos:
+                unavailable += 1
+                continue
+            info = infos[0]
+            try:
+                duration = float(info.get("duration") or 0)
+                size = int(info.get("size") or 0)
+            except (TypeError, ValueError):
+                unavailable += 1
+                continue
+            if duration <= 0 or size <= 0:
+                unavailable += 1
+                continue
+            updated += conn.execute(
+                "UPDATE episodes SET source_duration_s=?, byte_size=?,"
+                " file_url=COALESCE(NULLIF(?,''),file_url),"
+                " desc_url=COALESCE(NULLIF(?,''),desc_url),"
+                " mime=COALESCE(NULLIF(?,''),mime), updated_at=? WHERE pageid=?",
+                (duration, size, info.get("url", ""),
+                 info.get("descriptionurl", ""), info.get("mime", ""), now,
+                 int(page["pageid"]))).rowcount
+    return updated, unavailable
+
+
+def inventory_media(cfg: Config, session: requests.Session,
+                    conn: sqlite3.Connection, refresh_all: bool = False) -> Dict[str, int]:
+    """Inventory duration and source bytes without downloading media files."""
+    where = "status<>?"
+    args: List[Any] = [ST_GONE]
+    if not refresh_all:
+        where += " AND (source_duration_s IS NULL OR source_duration_s<=0)"
+    pageids = [row["pageid"] for row in conn.execute(
+        "SELECT pageid FROM episodes WHERE %s ORDER BY pageid" % where, args)]
+    stats = {"requested": len(pageids), "updated": 0, "unavailable": 0}
+    for start in range(0, len(pageids), 50):
+        batch = pageids[start:start + 50]
+        data = api_get(session, cfg.commons_api, {
+            "action": "query", "pageids": "|".join(str(pid) for pid in batch),
+            "prop": "videoinfo", "viprop": "url|size|mime|mediatype"})
+        done, unavailable = apply_inventory_pages(
+            conn, data.get("query", {}).get("pages", []))
+        stats["updated"] += done
+        stats["unavailable"] += unavailable
+        log.info("inventory: %d/%d requested (%d durations stored)",
+                 min(start + len(batch), len(pageids)), len(pageids), stats["updated"])
+    return stats
+
+
+def inventory_totals(cfg: Config, conn: sqlite3.Connection) -> Dict[str, float]:
+    row = conn.execute(
+        "SELECT COUNT(*) total,"
+        " SUM(CASE WHEN source_duration_s>0 THEN 1 ELSE 0 END) known,"
+        " COALESCE(SUM(source_duration_s),0) seconds,"
+        " COALESCE(SUM(CASE WHEN source_duration_s>0 THEN byte_size ELSE 0 END),0) bytes"
+        " FROM episodes WHERE status<>?", (ST_GONE,)).fetchone()
+    seconds = float(row["seconds"] or 0)
+    return {"total": float(row["total"] or 0), "known": float(row["known"] or 0),
+            "seconds": seconds, "source_bytes": float(row["bytes"] or 0),
+            "estimated_mp3_bytes": seconds * cfg.bitrate_kbps * 1000.0 / 8.0}
 
 
 # --------------------------------------------------------------------------
@@ -961,35 +1061,68 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         fb = fallback_title(row["commons_title"])
         episode_title = "%s (%s)" % (base_title, fb if fb != base_title else str(pageid))
 
-    # Best-effort imagery from the recorded revision. Never blocks the episode.
-    images: List[Dict[str, str]] = []
-    has_art = 0
-    if cfg.img_enabled and article_title:
-        try:
-            images, has_art = process_images(cfg, session, pageid,
-                                             article_title, rev_id)
-        except Exception as exc:  # noqa: BLE001 - imagery is optional by contract
-            log.warning("image pipeline failed for %s (continuing without): %s",
-                        article_title, exc)
-            images, has_art = [], 0
-
     with conn:
         conn.execute(
             "UPDATE episodes SET file_url=?, desc_url=?, sha1=?, byte_size=?, mime=?,"
             " upload_ts=?, first_upload_ts=?, uploader=?, artist=?,"
             " license_name=?, license_url=?, article_title=?, article_url=?,"
             " summary=?, article_class=?, rev_id=?, rev_ts=?, rev_url=?,"
-            " images_json=?, has_art=?, episode_title=?, updated_at=?"
+            " episode_title=?, updated_at=?"
             " WHERE pageid=?",
             (file_url, ii.get("descriptionurl", ""), (ii.get("sha1") or "").lower(),
              int(ii.get("size") or 0), ii.get("mime", ""), ii.get("timestamp", ""),
              first_ts, ii.get("user", ""), artist, license_name, license_url,
              article_title, article_url, summary, article_class,
-             rev_id, rev_ts, rev_url,
-             json.dumps(images, ensure_ascii=False) if images else None, has_art,
-             episode_title, iso(utcnow()), pageid))
+             rev_id, rev_ts, rev_url, episode_title, iso(utcnow()), pageid))
     result = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
     ensure(result is not None and result["file_url"], "enrichment persisted for %d" % pageid)
+    return result
+
+
+def refresh_article_for_publish(cfg: Config, session: requests.Session,
+                                conn: sqlite3.Connection,
+                                pageid: int) -> sqlite3.Row:
+    """Refresh current article text/rating and build historical imagery.
+
+    Commons recording metadata stays frozen at preparation time so a later
+    file replacement cannot silently change the media that was transcoded.
+    """
+    row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    require(row is not None, "publish refresh called for unknown pageid %d" % pageid)
+    summary = row["summary"] or ""
+    article_class = row["article_class"] or ""
+    article = row["article_title"]
+    if article:
+        try:
+            data = api_get(session, cfg.enwiki_api, {
+                "action": "query", "titles": article, "redirects": "1",
+                "prop": "extracts|pageassessments", "exintro": "1",
+                "explaintext": "1", "exchars": "1200", "palimit": "max"})
+            pages = data.get("query", {}).get("pages", [])
+            if pages and not pages[0].get("missing"):
+                summary = (pages[0].get("extract") or summary).strip()
+                article_class = best_class(pages[0].get("pageassessments"))
+        except EpisodeError as exc:
+            log.warning("current article refresh failed for %s: %s", article, exc)
+
+    images: List[Dict[str, str]] = []
+    has_art = 0
+    if cfg.img_enabled and article:
+        try:
+            images, has_art = process_images(
+                cfg, session, pageid, article, row["rev_id"])
+        except Exception as exc:  # noqa: BLE001 - imagery is optional by contract
+            log.warning("image pipeline failed for %s (continuing without): %s",
+                        article, exc)
+    with conn:
+        conn.execute(
+            "UPDATE episodes SET summary=?, article_class=?, images_json=?,"
+            " has_art=?, updated_at=? WHERE pageid=?",
+            (summary, article_class,
+             json.dumps(images, ensure_ascii=False) if images else None,
+             has_art, iso(utcnow()), pageid))
+    result = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    ensure(result is not None, "article refresh persisted for %d" % pageid)
     return result
 
 
@@ -1054,12 +1187,14 @@ def ffprobe_duration(path: str) -> float:
 
 
 def transcode(cfg: Config, pageid: int, title: str, artist: str,
-              src: str) -> Tuple[str, int, float]:
-    """Ogg/whatever -> normalized MP3 in web_dir/audio. Returns
+              src: str, dest_dir: Optional[str] = None) -> Tuple[str, int, float]:
+    """Ogg/whatever -> normalized MP3 in the requested directory. Returns
     (filename, bytes, duration_seconds)."""
     require(os.path.isfile(src) and os.path.getsize(src) > 0, "source audio exists")
     fname = "%d-%s.mp3" % (pageid, slugify(title))
-    dest = os.path.join(cfg.audio_dir, fname)
+    output_dir = dest_dir or cfg.audio_dir
+    os.makedirs(output_dir, exist_ok=True)
+    dest = os.path.join(output_dir, fname)
     part = dest + ".part"
 
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
@@ -1159,69 +1294,161 @@ def embed_id3_chapters(cfg: Config, path: str, row: sqlite3.Row) -> None:
 
 
 # --------------------------------------------------------------------------
-# Stage 5: publish (per-episode orchestration)
+# Stage 5: private preparation + publication
 # --------------------------------------------------------------------------
+
+def _media_paths(cfg: Config, row: sqlite3.Row) -> Tuple[str, str]:
+    fname = row["mp3_file"] or ""
+    return (os.path.join(cfg.prepared_audio_dir, fname),
+            os.path.join(cfg.audio_dir, fname))
+
+
+def _mark_episode_error(conn: sqlite3.Connection, pageid: int, exc: Exception) -> None:
+    now = iso(utcnow())
+    with conn:
+        conn.execute("UPDATE episodes SET status=?, attempts=attempts+1,"
+                     " last_error=?, updated_at=? WHERE pageid=?",
+                     (ST_ERROR, str(exc)[:1000], now, pageid))
+    log.warning("episode %d failed (will retry): %s", pageid, exc)
+
+
+def recover_stale_preparing(cfg: Config, conn: sqlite3.Connection) -> int:
+    stale_seconds = max(3600, cfg.ffmpeg_timeout * 2)
+    cutoff = iso(utcnow().replace(microsecond=0))
+    # julianday arithmetic avoids depending on a platform-specific datetime
+    # modifier and leaves actively transcoding rows alone.
+    with conn:
+        n = conn.execute(
+            "UPDATE episodes SET status=?, last_error=?, updated_at=?"
+            " WHERE status=? AND (julianday(?) - julianday(updated_at))*86400 > ?",
+            (ST_ERROR, "recovered after interrupted preparation", cutoff,
+             ST_PREPARING, cutoff, stale_seconds)).rowcount
+    if n:
+        log.warning("recovered %d interrupted preparation(s)", n)
+    return n
+
+
+def recover_missing_prepared(cfg: Config, conn: sqlite3.Connection) -> int:
+    missing = []
+    for row in conn.execute(
+            "SELECT pageid,mp3_file FROM episodes WHERE status=?", (ST_PREPARED,)):
+        staged, public = _media_paths(cfg, row)
+        if not (row["mp3_file"] and
+                (os.path.isfile(staged) or os.path.isfile(public))):
+            missing.append(row["pageid"])
+    if missing:
+        now = iso(utcnow())
+        with conn:
+            conn.executemany(
+                "UPDATE episodes SET status=?,last_error=?,updated_at=? WHERE pageid=?",
+                [(ST_ERROR, "prepared MP3 is missing", now, pid) for pid in missing])
+        log.warning("returned %d missing prepared file(s) to the retry queue",
+                    len(missing))
+    return len(missing)
+
+
+def prepare_episode(cfg: Config, session: requests.Session,
+                    conn: sqlite3.Connection, pageid: int) -> bool:
+    """Transcode one recording into private storage without publishing it."""
+    row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    require(row is not None, "prepare called for unknown pageid %d" % pageid)
+    if row["status"] == ST_PUBLISHED:
+        return True
+
+    if row["mp3_file"] and float(row["duration_s"] or 0) > 0:
+        staged, public = _media_paths(cfg, row)
+        existing = staged if os.path.isfile(staged) else public
+        if os.path.isfile(existing):
+            with conn:
+                conn.execute(
+                    "UPDATE episodes SET status=?, mp3_bytes=?, prepared_at=COALESCE("
+                    " prepared_at,?), attempts=0, last_error=NULL, updated_at=?"
+                    " WHERE pageid=?",
+                    (ST_PREPARED, os.path.getsize(existing), iso(utcnow()),
+                     iso(utcnow()), pageid))
+            return True
+
+    now = iso(utcnow())
+    with conn:
+        claimed = conn.execute(
+            "UPDATE episodes SET status=?, updated_at=? WHERE pageid=?"
+            " AND status IN (?,?) AND attempts<?",
+            (ST_PREPARING, now, pageid, ST_DISCOVERED, ST_ERROR,
+             cfg.max_attempts)).rowcount
+    if claimed != 1:
+        log.info("prepare skipped: pageid %d was claimed or is ineligible", pageid)
+        return False
+
+    try:
+        row = enrich(cfg, session, conn, pageid)
+        src = fetch_original(cfg, session, row)
+        try:
+            fname, size, duration = transcode(
+                cfg, pageid, row["episode_title"], row["artist"], src,
+                dest_dir=cfg.prepared_audio_dir)
+        finally:
+            if os.path.exists(src):
+                if cfg.keep_originals:
+                    shutil.move(src, os.path.join(
+                        cfg.originals_dir, os.path.basename(src)))
+                else:
+                    os.unlink(src)
+        now = iso(utcnow())
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?, mp3_file=?, mp3_bytes=?, duration_s=?,"
+                " source_duration_s=COALESCE(source_duration_s,?), prepared_at=?,"
+                " attempts=0, last_error=NULL, updated_at=? WHERE pageid=?",
+                (ST_PREPARED, fname, size, duration, duration, now, now, pageid))
+        log.info("prepared: %s (%s, %.1f MB)", row["episode_title"],
+                 hms(duration), size / 1048576.0)
+        time.sleep(1.0)  # politeness between full-file downloads
+        return True
+    except (EpisodeError, ContractViolation, requests.RequestException,
+            subprocess.TimeoutExpired, OSError) as exc:
+        _mark_episode_error(conn, pageid, exc)
+        return False
+
+
+def publish_prepared(cfg: Config, session: requests.Session,
+                     conn: sqlite3.Connection, pageid: int) -> bool:
+    """Atomically expose prepared audio and then mark the episode published."""
+    try:
+        row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+        require(row is not None, "publish called for unknown pageid %d" % pageid)
+        if row["status"] == ST_PUBLISHED:
+            return True
+        require(bool(row["mp3_file"]), "prepared row records an MP3 filename")
+        require(float(row["duration_s"] or 0) > 0, "prepared duration is positive")
+
+        row = refresh_article_for_publish(cfg, session, conn, pageid)
+        staged, public = _media_paths(cfg, row)
+        if os.path.isfile(staged):
+            os.replace(staged, public)
+        require(os.path.isfile(public), "prepared MP3 exists before publication")
+        embed_id3_chapters(cfg, public, row)
+        size = os.path.getsize(public)
+        now = iso(utcnow())
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?, mp3_bytes=?, published_at=?,"
+                " attempts=0, last_error=NULL, updated_at=? WHERE pageid=?",
+                (ST_PUBLISHED, size, now, now, pageid))
+        log.info("published: %s (%s%s)", row["episode_title"], hms(row["duration_s"]),
+                 ", %d image(s)" % len(json.loads(row["images_json"] or "[]"))
+                 if row["images_json"] else "")
+        return True
+    except (EpisodeError, ContractViolation, requests.RequestException,
+            subprocess.TimeoutExpired, OSError) as exc:
+        _mark_episode_error(conn, pageid, exc)
+        return False
+
 
 def process_episode(cfg: Config, session: requests.Session,
                     conn: sqlite3.Connection, pageid: int) -> bool:
-    """Take one catalog row all the way to published. Returns True on success;
-    on failure records the error and increments attempts (retried next run)."""
-    try:
-        row = enrich(cfg, session, conn, pageid)
-
-        have_mp3 = bool(row["mp3_file"]) and \
-            os.path.isfile(os.path.join(cfg.audio_dir, row["mp3_file"]))
-        if not have_mp3:
-            src = fetch_original(cfg, session, row)
-            try:
-                fname, size, duration = transcode(
-                    cfg, pageid, row["episode_title"], row["artist"], src)
-            finally:
-                if os.path.exists(src):
-                    if cfg.keep_originals:
-                        shutil.move(src, os.path.join(
-                            cfg.originals_dir, os.path.basename(src)))
-                    else:
-                        os.unlink(src)
-            with conn:
-                conn.execute("UPDATE episodes SET mp3_file=?, mp3_bytes=?, duration_s=?,"
-                             " updated_at=? WHERE pageid=?",
-                             (fname, size, duration, iso(utcnow()), pageid))
-            row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
-            if row["images_json"]:
-                embed_id3_chapters(cfg, os.path.join(cfg.audio_dir, fname), row)
-                with conn:  # tag bytes changed the enclosure length
-                    conn.execute("UPDATE episodes SET mp3_bytes=? WHERE pageid=?",
-                                 (os.path.getsize(os.path.join(cfg.audio_dir, fname)),
-                                  pageid))
-                row = conn.execute("SELECT * FROM episodes WHERE pageid=?",
-                                   (pageid,)).fetchone()
-
-        # HDZ: assert the world is in order before the visible side effect.
-        require(bool(row["mp3_file"]), "mp3 recorded in catalog before publish")
-        require(os.path.isfile(os.path.join(cfg.audio_dir, row["mp3_file"])),
-                "mp3 exists on disk before publish")
-        require(float(row["duration_s"] or 0) > 0, "duration known before publish")
-        now = iso(utcnow())
-        with conn:
-            conn.execute("UPDATE episodes SET status=?, published_at=?, last_error=NULL,"
-                         " updated_at=? WHERE pageid=?",
-                         (ST_PUBLISHED, now, now, pageid))
-        log.info("published: %s (%s%s)", row["episode_title"],
-                 hms(row["duration_s"]),
-                 ", %d image(s)" % len(json.loads(row["images_json"] or "[]"))
-                 if row["images_json"] else "")
-        time.sleep(1.0)  # politeness between full-file downloads
-        return True
-
-    except (EpisodeError, ContractViolation, requests.RequestException) as exc:
-        now = iso(utcnow())
-        with conn:
-            conn.execute("UPDATE episodes SET status=?, attempts=attempts+1,"
-                         " last_error=?, updated_at=? WHERE pageid=?",
-                         (ST_ERROR, str(exc)[:1000], now, pageid))
-        log.warning("episode %d failed (will retry): %s", pageid, exc)
-        return False
+    """Prepare and immediately publish one episode (the new-upload path)."""
+    return (prepare_episode(cfg, session, conn, pageid)
+            and publish_prepared(cfg, session, conn, pageid))
 
 
 def pick_new_uploads(cfg: Config, conn: sqlite3.Connection) -> List[int]:
@@ -1239,9 +1466,12 @@ def archive_published_today(conn: sqlite3.Connection) -> int:
     ).fetchone()["n"]
 
 
-def archive_quota_for_run(cfg: Config, conn: sqlite3.Connection) -> int:
-    remaining = max(0, cfg.drip_per_day - archive_published_today(conn))
-    return min(remaining, cfg.archive_per_run)
+def published_today_metrics(conn: sqlite3.Connection) -> Tuple[int, float]:
+    row = conn.execute(
+        "SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) seconds FROM episodes"
+        " WHERE published_at IS NOT NULL AND date(published_at)=date('now')"
+    ).fetchone()
+    return int(row["n"]), float(row["seconds"] or 0)
 
 
 def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
@@ -1253,10 +1483,64 @@ def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
     return [r["pageid"] for r in rows]
 
 
+def prepared_archive_rows(cfg: Config, conn: sqlite3.Connection) -> List[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
+        " AND duration_s>0 ORDER BY drip_rank ASC LIMIT ?",
+        (ST_PREPARED, cfg.selection_pool)).fetchall()
+
+
+def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
+                          min_count: int, max_count: int) -> List[sqlite3.Row]:
+    """Choose a close duration match while always advancing the first row."""
+    if target_seconds <= 0 and min_count <= 0:
+        return []
+    candidates = [r for r in rows if float(r["duration_s"] or 0) > 0]
+    if not candidates or max_count <= 0:
+        return []
+    max_count = max(min_count, max_count)
+    target = max(0, int(round(target_seconds)))
+    first_total = int(round(float(candidates[0]["duration_s"])))
+    # (count, sum capped at target) -> (actual sum, tuple of row indexes).
+    states: Dict[Tuple[int, int], Tuple[int, Tuple[int, ...]]] = {
+        (1, min(first_total, target)): (first_total, (0,))}
+    for idx, row in enumerate(candidates[1:], start=1):
+        duration = int(round(float(row["duration_s"])))
+        additions: Dict[Tuple[int, int], Tuple[int, Tuple[int, ...]]] = {}
+        for (count, _), (actual, indexes) in list(states.items()):
+            if count >= max_count:
+                continue
+            new_actual = actual + duration
+            key = (count + 1, min(new_actual, target))
+            value = (new_actual, indexes + (idx,))
+            previous = additions.get(key) or states.get(key)
+            if previous is None or value < previous:
+                additions[key] = value
+        for key, value in additions.items():
+            previous = states.get(key)
+            if previous is None or value < previous:
+                states[key] = value
+
+    valid = [(actual, indexes) for (count, _), (actual, indexes) in states.items()
+             if count >= min_count]
+    if not valid:
+        return []
+    meeting = [(actual, indexes) for actual, indexes in valid if actual >= target]
+    if meeting:
+        _, chosen = min(meeting, key=lambda item: (
+            item[0] - target, len(item[1]), item[1]))
+    else:
+        _, chosen = min(valid, key=lambda item: (
+            -item[0], len(item[1]), item[1]))
+    return [candidates[i] for i in chosen]
+
+
 def select_and_publish(cfg: Config, session: requests.Session,
                        conn: sqlite3.Connection,
                        include_archive: bool = True) -> Dict[str, int]:
     stats = {"new_published": 0, "archive_published": 0, "failed": 0}
+    recover_stale_preparing(cfg, conn)
+    recover_missing_prepared(cfg, conn)
 
     for pid in pick_new_uploads(cfg, conn):
         if process_episode(cfg, session, conn, pid):
@@ -1267,20 +1551,47 @@ def select_and_publish(cfg: Config, session: requests.Session,
     if not include_archive:
         return stats
 
-    # Count today's archive publications and cap both the day and this run.
-    already = archive_published_today(conn)
-    remaining = max(0, cfg.drip_per_day - already)
-    quota = min(remaining, cfg.archive_per_run)
-    log.info("archive drip: %d published today, %d remaining, publishing up to %d",
-             already, remaining, quota)
-    if quota:
-        for pid in pick_archive_candidates(cfg, conn, limit=quota * 4 + 8):
-            if stats["archive_published"] >= quota:
-                break
-            if process_episode(cfg, session, conn, pid):
-                stats["archive_published"] += 1
-            else:
-                stats["failed"] += 1
+    today_count, today_seconds = published_today_metrics(conn)
+    target = cfg.target_minutes_per_day * 60.0
+    needed_seconds = max(0.0, target - today_seconds)
+    min_needed = max(0, cfg.min_episodes_per_day - today_count)
+    max_remaining = max(0, cfg.max_archive_per_day - archive_published_today(conn))
+    if needed_seconds <= 0 and min_needed <= 0:
+        log.info("daily target already met: %d episode(s), %s", today_count,
+                 hms(today_seconds))
+        return stats
+    if max_remaining <= 0:
+        log.warning("daily target short by %s, but archive safety cap is reached",
+                    hms(needed_seconds))
+        return stats
+
+    tried = set()
+    batch: List[sqlite3.Row] = []
+    while True:
+        rows = prepared_archive_rows(cfg, conn)
+        batch = choose_duration_batch(
+            rows, needed_seconds, min_needed, max_remaining)
+        batch_seconds = sum(float(row["duration_s"] or 0) for row in batch)
+        sufficient = (len(batch) >= min_needed and batch_seconds >= needed_seconds)
+        if sufficient or len(rows) >= min(cfg.selection_pool, max_remaining):
+            break
+        candidates = [pid for pid in pick_archive_candidates(
+            cfg, conn, cfg.selection_pool * 2) if pid not in tried]
+        if not candidates:
+            break
+        pid = candidates[0]
+        tried.add(pid)
+        if not prepare_episode(cfg, session, conn, pid):
+            stats["failed"] += 1
+
+    planned_seconds = sum(float(row["duration_s"] or 0) for row in batch)
+    log.info("daily target: %s published, need %s; selected %d archive episode(s), %s",
+             hms(today_seconds), hms(needed_seconds), len(batch), hms(planned_seconds))
+    for row in batch:
+        if publish_prepared(cfg, session, conn, row["pageid"]):
+            stats["archive_published"] += 1
+        else:
+            stats["failed"] += 1
     return stats
 
 
@@ -1912,14 +2223,18 @@ def setup_logging(cfg: Optional[Config], verbose: bool) -> None:
         log.addHandler(fileh)
 
 
-def acquire_lock(cfg: Config):
+def acquire_file_lock(path: str):
     import fcntl
-    fh = open(cfg.lock_path, "w")
+    fh = open(path, "w")
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        raise FatalError("another spokenpod run holds the lock (%s)" % cfg.lock_path)
+        raise FatalError("another spokenpod run holds the lock (%s)" % path)
     return fh  # keep the handle alive for the process lifetime
+
+
+def acquire_lock(cfg: Config):
+    return acquire_file_lock(cfg.lock_path)
 
 
 def check_environment(cfg: Config) -> None:
@@ -1952,6 +2267,71 @@ def cmd_scan(cfg: Config) -> int:
     conn = db_connect(cfg)
     session = build_session(cfg)
     scan_categories(cfg, session, conn)
+    return 0
+
+
+def cmd_inventory(cfg: Config) -> int:
+    cfg.ensure_dirs()
+    lock = acquire_lock(cfg)  # noqa: F841
+    conn = db_connect(cfg)
+    session = build_session(cfg)
+    scan_categories(cfg, session, conn)
+    stats = inventory_media(cfg, session, conn, refresh_all=True)
+    totals = inventory_totals(cfg, conn)
+    log.info("inventory complete: %d updated, %d unavailable",
+             stats["updated"], stats["unavailable"])
+    print("inventory: %d/%d durations known" %
+          (int(totals["known"]), int(totals["total"])))
+    print("  total audio: %.1f hours" % (totals["seconds"] / 3600.0))
+    print("  source downloads: %.1f GiB" %
+          (totals["source_bytes"] / 1073741824.0))
+    print("  estimated %d kbps staging: %.1f GiB" %
+          (cfg.bitrate_kbps, totals["estimated_mp3_bytes"] / 1073741824.0))
+    return 0
+
+
+def prepare_archive_backlog(cfg: Config, session: requests.Session,
+                            conn: sqlite3.Connection, limit: int = 0) -> Dict[str, int]:
+    recover_stale_preparing(cfg, conn)
+    recover_missing_prepared(cfg, conn)
+    stats = {"prepared": 0, "failed": 0, "skipped": 0}
+    seen = set()
+    while not limit or len(seen) < limit:
+        recover_stale_preparing(cfg, conn)
+        candidates = [pid for pid in pick_archive_candidates(
+            cfg, conn, limit or 1000000) if pid not in seen]
+        if not candidates:
+            break
+        for pid in candidates:
+            if limit and len(seen) >= limit:
+                break
+            seen.add(pid)
+            free_gb = shutil.disk_usage(cfg.data_dir).free / 1073741824.0
+            if free_gb < cfg.prepare_min_free_gb:
+                log.warning("preparation paused: %.1f GiB free is below %d GiB floor",
+                            free_gb, cfg.prepare_min_free_gb)
+                return stats
+            if prepare_episode(cfg, session, conn, pid):
+                stats["prepared"] += 1
+            else:
+                row = conn.execute("SELECT status FROM episodes WHERE pageid=?",
+                                   (pid,)).fetchone()
+                if row and row["status"] == ST_ERROR:
+                    stats["failed"] += 1
+                else:
+                    stats["skipped"] += 1
+    return stats
+
+
+def cmd_prepare(cfg: Config, limit: int = 0) -> int:
+    cfg.ensure_dirs()
+    lock = acquire_file_lock(cfg.prepare_lock_path)  # noqa: F841
+    check_environment(cfg)
+    conn = db_connect(cfg)
+    session = build_session(cfg)
+    stats = prepare_archive_backlog(cfg, session, conn, limit)
+    log.info("prepare complete: %d prepared, %d failed, %d skipped",
+             stats["prepared"], stats["failed"], stats["skipped"])
     return 0
 
 
@@ -2008,25 +2388,52 @@ def cmd_status(cfg: Config) -> int:
     if with_images:
         print("  published with images: %d" % with_images)
     pend = conn.execute(
-        "SELECT COUNT(*) n FROM episodes WHERE status IN (?,?) AND is_new_upload=0",
-        (ST_DISCOVERED, ST_ERROR)).fetchone()["n"]
+        "SELECT COUNT(*) n FROM episodes WHERE status IN (?,?,?,?)"
+        " AND is_new_upload=0",
+        (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR)).fetchone()["n"]
+    totals = inventory_totals(cfg, conn)
     if pend:
-        years = pend / max(1, cfg.drip_per_day) / 365.25
-        print("  archive backlog: %d (~%.1f years at %d/day)"
-              % (pend, years, cfg.drip_per_day))
-    print("  archive cadence: %d/day, at most %d/run"
-          % (cfg.drip_per_day, cfg.archive_per_run))
-    print("  published today (UTC): %d archive + %d new" % (
-        archive_published_today(conn),
-        conn.execute("SELECT COUNT(*) n FROM episodes WHERE is_new_upload=1 AND"
-                     " published_at IS NOT NULL AND date(published_at)=date('now')"
-                     ).fetchone()["n"]))
+        backlog_seconds = float(conn.execute(
+            "SELECT COALESCE(SUM(COALESCE(duration_s,source_duration_s,0)),0) seconds"
+            " FROM episodes WHERE is_new_upload=0 AND status IN (?,?,?,?)",
+            (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR)
+        ).fetchone()["seconds"] or 0)
+        known_days = backlog_seconds / max(60.0, cfg.target_minutes_per_day * 60.0)
+        print("  archive backlog: %d (~%.1f years of inventoried audio at %d min/day)"
+              % (pend, known_days / 365.25, cfg.target_minutes_per_day))
+    print("  daily target: at least %d episode(s) and %d minutes; archive cap %d"
+          % (cfg.min_episodes_per_day, cfg.target_minutes_per_day,
+             cfg.max_archive_per_day))
+    today_count, today_seconds = published_today_metrics(conn)
+    new_today = conn.execute(
+        "SELECT COUNT(*) n FROM episodes WHERE is_new_upload=1 AND"
+        " published_at IS NOT NULL AND date(published_at)=date('now')"
+    ).fetchone()["n"]
+    print("  published today (UTC): %d episode(s), %s (%d archive + %d new)" % (
+        today_count, hms(today_seconds), archive_published_today(conn), new_today))
+    print("  inventory: %d/%d durations, %.1f hours, %.1f GiB source,"
+          " %.1f GiB estimated staging" % (
+              int(totals["known"]), int(totals["total"]),
+              totals["seconds"] / 3600.0,
+              totals["source_bytes"] / 1073741824.0,
+              totals["estimated_mp3_bytes"] / 1073741824.0))
+    prepared = conn.execute(
+        "SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) seconds,"
+        " COALESCE(SUM(mp3_bytes),0) bytes FROM episodes WHERE status=?",
+        (ST_PREPARED,)).fetchone()
+    print("  prepared privately: %d episode(s), %s, %.1f GiB; disk free %.1f GiB" % (
+        prepared["n"], hms(float(prepared["seconds"] or 0)),
+        float(prepared["bytes"] or 0) / 1073741824.0,
+        shutil.disk_usage(cfg.data_dir).free / 1073741824.0))
     print("\n  next 5 in the drip:")
     for row in conn.execute(
-            "SELECT commons_title FROM episodes WHERE is_new_upload=0 AND status"
-            " IN (?,?) AND attempts < ? ORDER BY drip_rank ASC LIMIT 5",
-            (ST_DISCOVERED, ST_ERROR, cfg.max_attempts)):
-        print("   ", row["commons_title"])
+            "SELECT commons_title,status,COALESCE(duration_s,source_duration_s) duration"
+            " FROM episodes WHERE is_new_upload=0 AND status IN (?,?,?,?)"
+            " AND attempts < ? ORDER BY drip_rank ASC LIMIT 5",
+            (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR,
+             cfg.max_attempts)):
+        duration = " (%s)" % hms(float(row["duration"])) if row["duration"] else ""
+        print("    %s [%s]%s" % (row["commons_title"], row["status"], duration))
     errs = conn.execute(
         "SELECT commons_title, last_error FROM episodes WHERE status=? AND"
         " attempts >= ? LIMIT 5", (ST_ERROR, cfg.max_attempts)).fetchall()
@@ -2073,7 +2480,9 @@ def _selftest_config(tmp: str) -> "Config":
             "owner_email = a@example.test\nbase_url = https://example.test/podcast\n"
             "category = Society & Culture\n"
             "[source]\ncontact = a@example.test\n"
-            "[pipeline]\ndrip_per_day = 2\narchive_per_run = 1\n"
+            "[pipeline]\ntarget_minutes_per_day = 30\n"
+            "min_episodes_per_day = 1\nmax_archive_per_day = 12\n"
+            "selection_pool = 40\nprepare_min_free_gb = 1\n"
             "[paths]\ndata_dir = %s\nweb_dir = %s\n"
             % (os.path.join(tmp, "data"), os.path.join(tmp, "web")))
     return Config(path)
@@ -2221,14 +2630,39 @@ def cmd_selftest() -> int:
         ensure(pick_new_uploads(cfg, conn) == [99], "new upload selected first")
         ensure(pick_archive_candidates(cfg, conn, 2) == [2, 4],
                "drip follows stable random rank")
-        ensure(archive_published_today(conn) == 0, "quota starts empty")
-        ensure(archive_quota_for_run(cfg, conn) == 1, "per-run cap applies")
+
+        done, unavailable = apply_inventory_pages(conn, [{
+            "pageid": 1, "videoinfo": [{"duration": 321.5, "size": 4567,
+                "url": "https://upload.wikimedia.org/test.ogg",
+                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Test.ogg",
+                "mime": "application/ogg"}]}])
+        ensure((done, unavailable) == (1, 0), "inventory result counted")
+        inv = conn.execute("SELECT source_duration_s,byte_size FROM episodes"
+                           " WHERE pageid=1").fetchone()
+        ensure(inv["source_duration_s"] == 321.5 and inv["byte_size"] == 4567,
+               "inventory facts persisted")
+
         with conn:
-            conn.execute("UPDATE episodes SET status=?, published_at=? WHERE pageid=2",
-                         (ST_PUBLISHED, iso(utcnow())))
+            for pid, duration in ((2, 300.0), (4, 1140.0),
+                                  (1, 900.0), (3, 600.0)):
+                conn.execute("UPDATE episodes SET status=?,duration_s=? WHERE pageid=?",
+                             (ST_PREPARED, duration, pid))
+        rows = prepared_archive_rows(cfg, conn)
+        chosen = choose_duration_batch(rows, 1800, 1, 12)
+        ensure([row["pageid"] for row in chosen] == [2, 1, 3],
+               "duration matcher hits target while advancing first row")
+        with conn:
+            conn.execute("UPDATE episodes SET duration_s=2400 WHERE pageid=2")
+        chosen = choose_duration_batch(prepared_archive_rows(cfg, conn), 1800, 1, 12)
+        ensure([row["pageid"] for row in chosen] == [2],
+               "one long first episode satisfies the target")
+
+        with conn:
+            conn.execute("UPDATE episodes SET status=?,duration_s=?,published_at=?"
+                         " WHERE pageid=2", (ST_PUBLISHED, 600.0, iso(utcnow())))
         ensure(archive_published_today(conn) == 1, "today's publishes counted")
-        ensure(archive_quota_for_run(cfg, conn) == 1,
-               "idempotent daily quota leaves one slot")
+        ensure(published_today_metrics(conn) == (1, 600.0),
+               "UTC-day duration accounting")
         with conn:  # pageid 2 has no mp3 file; put it back so later tests are clean
             conn.execute("UPDATE episodes SET status=?, published_at=NULL"
                          " WHERE pageid=2", (ST_DISCOVERED,))
@@ -2240,12 +2674,15 @@ def cmd_selftest() -> int:
                         "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
                         "-ac", "1", tone], check=True, timeout=120)
         fname, size, dur = transcode(cfg, 4242, "Tone; `$(echo pwned)` — test",
-                                     "Reader", tone)
-        ensure(os.path.isfile(os.path.join(cfg.audio_dir, fname)), "mp3 written")
+                                     "Reader", tone, cfg.prepared_audio_dir)
+        ensure(os.path.isfile(os.path.join(cfg.prepared_audio_dir, fname)),
+               "prepared MP3 written privately")
+        ensure(not os.path.exists(os.path.join(cfg.audio_dir, fname)),
+               "prepared MP3 is not public")
         ensure(1.5 <= dur <= 3.5, "duration ~2s, got %.2f" % dur)
         ensure(size > 1000, "mp3 non-trivial")
         ensure(re.fullmatch(r"4242-[a-z0-9-]+\.mp3", fname), "hostile title sanitized")
-        cfg_holder["tone_mp3"] = os.path.join(cfg.audio_dir, fname)
+        cfg_holder["tone_mp3"] = os.path.join(cfg.prepared_audio_dir, fname)
 
     def _dims(path: str) -> Tuple[int, int]:
         out = subprocess.run(
@@ -2399,7 +2836,7 @@ def cmd_selftest() -> int:
     check("class ranking", t_class_rank)
     check("article image extractor", t_extractor)
     check("config validation", t_config_validation)
-    check("db + drip quota", t_db_and_drip)
+    check("db + inventory + duration target", t_db_and_drip)
     if have_ffmpeg:
         check("ffmpeg transcode roundtrip", t_transcode_roundtrip)
         check("ffmpeg image ops", t_image_ops)
@@ -2447,12 +2884,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     for name, hlp in [
             ("init", "create directories, database, and the drip epoch"),
             ("scan", "scan Commons categories into the catalog (no publishing)"),
+            ("inventory", "store Commons durations and source sizes without downloading"),
             ("refresh", "scan + publish new uploads only + render everything"),
             ("run", "refresh + publish one scheduled archive batch"),
             ("rebuild", "re-render chapters/feed/site/episodes.json from the DB"),
             ("status", "show catalog counts and the upcoming drip"),
             ("selftest", "offline smoke test (no network, uses a temp dir)")]:
         sub.add_parser(name, help=hlp)
+    prep = sub.add_parser("prepare", help="privately transcode archive recordings")
+    prep.add_argument("--limit", type=int, default=0,
+                      help="maximum recordings this invocation (0 = all)")
     args = parser.parse_args(argv)
 
     if args.command == "selftest":
@@ -2466,8 +2907,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     setup_logging(cfg, args.verbose)
     try:
+        if args.command == "prepare":
+            if args.limit < 0:
+                raise FatalError("prepare --limit must be zero or positive")
+            return cmd_prepare(cfg, args.limit)
         return {"init": cmd_init, "scan": cmd_scan, "refresh": cmd_refresh,
-                "run": cmd_run,
+                "inventory": cmd_inventory, "run": cmd_run,
                 "rebuild": cmd_rebuild, "status": cmd_status}[args.command](cfg)
     except FatalError as exc:
         log.error("%s", exc)

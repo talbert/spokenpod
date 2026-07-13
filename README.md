@@ -9,8 +9,8 @@ optional community votes and comments. Built for a Debian 11-era box
 Two programs, no framework:
 
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
-  genuinely new uploads promptly. One daily `run` releases two archive
-  recordings as a batch, respecting `drip_per_day` and `archive_per_run`.
+  genuinely new uploads promptly. One daily `run` selects prepared archive
+  recordings to reach about 30 minutes of total UTC-day audio.
   Single file, stdlib + `requests`, state in one SQLite database.
 * `social_api.py`, a small WSGI app for votes and comments. Optional: the
   site hides those widgets automatically when the API is absent.
@@ -87,6 +87,8 @@ checks UTC explicitly. It refreshes every two hours and releases one batch:
 ```
 17,47 * * * * /opt/spokenpod/cron-dispatch.sh \
   >> /var/lib/spokenpod/cron.out 2>&1
+@reboot /opt/spokenpod/prepare-backlog.sh \
+  >> /var/lib/spokenpod/prepare.out 2>&1
 ```
 
 ## How images and chapters work (and their honest limits)
@@ -208,18 +210,24 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 
 ## Operations
 
-* `status` shows catalog counts, today's quota usage, the next five drip
-  picks, and exhausted-retry errors.
+* `inventory` stores every Commons duration and source size without downloading
+  the media, then reports total runtime and storage estimates.
+* `prepare` resumably transcodes archive recordings into private storage;
+  `prepare-backlog.sh` runs it at low CPU/I/O priority.
+* `status` shows inventory/preparation progress, today's duration, the next
+  five drip picks, and exhausted-retry errors.
 * `refresh` scans Commons, immediately publishes new uploads, and re-renders
   outputs without advancing the archive drip.
-* `run` does everything `refresh` does and publishes at most
-  `archive_per_run` archive recordings without exceeding `drip_per_day`.
+* `run` does everything `refresh` does and selects prepared archive recordings
+  close to the remaining `target_minutes_per_day`. New uploads always bypass
+  the target and the archive safety ceiling.
 * `rebuild` re-renders chapters JSON, feed, site, and episodes.json from the
   database without touching the network.
 * Logs: `/var/lib/spokenpod/spokenpod.log` (rotating). Lock file prevents
   overlapping runs; cron's `flock` is belt and braces.
-* Idempotent quota: repeated `run` calls never exceed `drip_per_day`, and each
-  invocation is capped by `archive_per_run`.
+* Idempotent target: repeated `run` calls count duration already published in
+  the current UTC day; the earliest backlog item is always included to prevent
+  duration matching from starving awkward recordings.
 * Feed/site are pure functions of the database; `selftest` (13 checks)
   verifies this plus injection-safety, drip math, transcode, image ops,
   extractor behavior, and chapters. Run it after any edit.
