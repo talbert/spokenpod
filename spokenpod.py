@@ -193,6 +193,11 @@ def slugify(text: str, max_len: int = 60) -> str:
 
 
 _TAG_RE = re.compile(r"<[^>]*>")
+_CREDIT_BREAK_RE = re.compile(
+    r"<\s*(?:br\b[^>]*|/p\s*|/div\s*|/li\s*)>", re.IGNORECASE)
+_SPEAKER_LABEL_RE = re.compile(r"(?:^|\s)speakers?\s*:\s*(.+)$", re.IGNORECASE)
+_ARTICLE_AUTHORS_RE = re.compile(
+    r"\s+authors\s+of\s+(?:the\s+)?article\b.*$", re.IGNORECASE)
 
 
 def strip_html(text: str, max_len: int = 300) -> str:
@@ -200,6 +205,31 @@ def strip_html(text: str, max_len: int = 300) -> str:
     plain = html.unescape(_TAG_RE.sub(" ", text or ""))
     plain = re.sub(r"\s+", " ", plain).strip()
     return plain[:max_len].strip()
+
+
+def reader_from_artist(text: str) -> str:
+    """Extract the reader from Commons Artist credits.
+
+    Spoken-article uploads sometimes put both ``Speaker: USER`` and an
+    ``Authors of the article`` attribution in Artist. Preserve ordinary Artist
+    values, but do not flatten that second credit into the reader's name.
+    """
+    raw = text or ""
+    for part in _CREDIT_BREAK_RE.split(raw):
+        plain = strip_html(part)
+        match = _SPEAKER_LABEL_RE.search(plain)
+        if match:
+            reader = _ARTICLE_AUTHORS_RE.sub("", match.group(1)).strip()
+            if reader:
+                return reader
+
+    plain = strip_html(raw)
+    match = _SPEAKER_LABEL_RE.search(plain)
+    if match:
+        reader = _ARTICLE_AUTHORS_RE.sub("", match.group(1)).strip()
+        if reader:
+            return reader
+    return plain
 
 
 def truncate(text: str, limit: int) -> str:
@@ -888,7 +918,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     first_ts = min(all_ts) if all_ts else (ii.get("timestamp") or "")
 
     ext = {k: v.get("value", "") for k, v in (ii.get("extmetadata") or {}).items()}
-    artist = strip_html(ext.get("Artist", "")) or ii.get("user", "") or "a Wikipedia volunteer"
+    artist = reader_from_artist(ext.get("Artist", "")) or \
+        ii.get("user", "") or "a Wikipedia volunteer"
     license_name = strip_html(ext.get("LicenseShortName", "")) or \
         strip_html(ext.get("UsageTerms", "")) or "see file page for license"
     license_url = ext.get("LicenseUrl", "").strip()
@@ -2118,6 +2149,15 @@ def cmd_selftest() -> int:
     def t_text_helpers():
         ensure(hms(3671) == "1:01:11", "hms")
         ensure(strip_html("<a href='x'>Jane &amp; Joe</a>") == "Jane & Joe", "strip_html")
+        compound_credit = (
+            '<p><b>Speaker:</b> <a href="/wiki/User:TheFugeni">TheFugeni</a><br>'
+            '</p><b><a href="https://example.test/authors">Authors of the article</a></b>')
+        ensure(reader_from_artist(compound_credit) == "TheFugeni",
+               "compound Commons credit yields only the speaker")
+        ensure(reader_from_artist("Speaker: Clay2004 Authors of the article")
+               == "Clay2004", "flattened compound credit yields only the speaker")
+        ensure(reader_from_artist("<a href='x'>Jane &amp; Joe</a>") == "Jane & Joe",
+               "ordinary Commons Artist credit is preserved")
         ensure(fallback_title("File:En-Elizabeth Needham-article.oga")
                == "Elizabeth Needham", "fallback title")
         ensure(truncate("word " * 100, 30).endswith("…"), "truncate marks cuts")
