@@ -53,7 +53,7 @@ sudo mkdir -p /opt/spokenpod /etc/spokenpod
 sudo install -d -o YOUR_USER /var/lib/spokenpod /var/www/podcast
 sudo cp spokenpod.py social_api.py cron-dispatch.sh /opt/spokenpod/
 sudo cp config.example.ini /etc/spokenpod/config.ini
-sudo nano /etc/spokenpod/config.ini        # title, emails, base_url, salt
+sudo nano /etc/spokenpod/config.ini        # title, author, contact, base URL, salt
 python3 /opt/spokenpod/spokenpod.py selftest
 python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini init
 # cover art: square JPEG, 1400-3000 px -> /var/www/podcast/art/cover.jpg
@@ -167,8 +167,10 @@ CLI: `pending`, `approve ID..`, `reject ID..`, `delete ID..`,
    different logo. With your own domain, every future server move is a DNS
    edit and nothing else. Optionally put Cloudflare's free tier in front:
    hides the home IP, absorbs feed polling.
-2. Cover art at `art/cover.jpg` (square, 1400-3000 px), `owner_email`
-   reachable.
+2. Put cover art at `art/cover.jpg` (square, 1400-3000 px), and keep the
+   private show contact current in Apple Podcasts Connect and Spotify for
+   Creators. Owner names and email addresses are intentionally not emitted
+   in the public RSS feed.
 3. Validate: https://podba.se/validate/ or https://castfeedvalidator.com
 4. Submit the feed URL to Apple Podcasts Connect and Spotify for Creators;
    everything else (Overcast, Pocket Casts, etc.) syndicates from Apple's

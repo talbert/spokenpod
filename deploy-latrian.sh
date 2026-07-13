@@ -65,8 +65,7 @@ if [ ! -f /etc/spokenpod/config.ini ]; then
     SALT="$(openssl rand -hex 16 2>/dev/null || python3 -c 'import secrets;print(secrets.token_hex(16))')"
     sed -i "s/^salt = CHANGE_ME/salt = ${SALT}/" /etc/spokenpod/config.ini
     echo "ok: created /etc/spokenpod/config.ini with a generated salt"
-    echo "    EDIT IT before the first run: title, author, owner_email,"
-    echo "    contact, and base_url."
+    echo "    EDIT IT before the first run: title, author, contact, and base_url."
 else
     echo "ok: existing config kept untouched"
     grep -q '^salt = CHANGE_ME' /etc/spokenpod/config.ini && \
@@ -143,7 +142,7 @@ echo "ok: new-upload refresh, daily duration target, and resumable preparation i
 cat <<EOF
 
 DONE. Nothing under p70d was read or written. Next steps, in order:
-  1. nano /etc/spokenpod/config.ini      (title, author, emails, base_url)
+  1. nano /etc/spokenpod/config.ini      (title, author, contact, base_url)
   2. put square cover art (1400-3000 px JPEG) at /var/www/podcast/art/cover.jpg
   3. first run, watched:
        sudo -u $PIPELINE_USER python3 /opt/spokenpod/spokenpod.py \\

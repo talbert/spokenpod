@@ -327,8 +327,6 @@ class Config:
         self.subtitle = get("show", "subtitle", "")
         self.description = get("show", "description", req=True)
         self.author = get("show", "author", req=True)
-        self.owner_name = get("show", "owner_name", self.author)
-        self.owner_email = get("show", "owner_email", req=True)
         self.maintainer_credit = get("show", "maintainer_credit", "")
         self.language = get("show", "language", "en")
         self.category = get("show", "category", "Society & Culture")
@@ -402,8 +400,6 @@ class Config:
                             "(Apple/Spotify require TLS)")
         if self.enclosure_prefix and not self.enclosure_prefix.startswith("https://"):
             problems.append("[show] enclosure_prefix must start with https://")
-        if self.owner_email and "@" not in self.owner_email:
-            problems.append("[show] owner_email does not look like an email address")
         if not self.categories:
             problems.append("[source] categories must list at least one Commons category")
         for d in (self.data_dir, self.web_dir):
@@ -1707,9 +1703,6 @@ def render_feed(cfg: Config, conn: sqlite3.Connection) -> str:
     if rows:
         _sub(ch, "lastBuildDate", rfc2822(parse_iso(rows[0]["published_at"])))
     _sub(ch, "{%s}author" % ITUNES_NS, cfg.author)
-    owner = _sub(ch, "{%s}owner" % ITUNES_NS)
-    _sub(owner, "{%s}name" % ITUNES_NS, cfg.owner_name)
-    _sub(owner, "{%s}email" % ITUNES_NS, cfg.owner_email)
     _sub(ch, "{%s}image" % ITUNES_NS, attrib={"href": artwork_url})
     img = _sub(ch, "image")
     _sub(img, "url", artwork_url)
@@ -2481,7 +2474,7 @@ def _selftest_config(tmp: str) -> "Config":
         fh.write(
             "[show]\ntitle = Selftest Show\ndescription = d\nauthor = a\n"
             "maintainer_credit = Curated & maintained by Test Person.\n"
-            "owner_email = a@example.test\nbase_url = https://example.test/podcast\n"
+            "base_url = https://example.test/podcast\n"
             "category = Society & Culture\n"
             "[source]\ncontact = a@example.test\n"
             "[pipeline]\ntarget_minutes_per_day = 30\n"
@@ -2606,7 +2599,7 @@ def cmd_selftest() -> int:
         bad = os.path.join(tmp, "bad.ini")
         with open(bad, "w") as fh:
             fh.write("[show]\ntitle=t\ndescription=d\nauthor=a\n"
-                     "owner_email=nope\nbase_url=http://insecure\n"
+                     "base_url=http://insecure\n"
                      "enclosure_prefix=ftp://x\n"
                      "[source]\ncontact=\n[social]\nmoderation=maybe\n"
                      "[paths]\ndata_dir=rel\nweb_dir=/w\n")
@@ -2614,7 +2607,7 @@ def cmd_selftest() -> int:
             Config(bad)
             raise AssertionError("bad config accepted")
         except FatalError as exc:
-            for needle in ("https://", "owner_email", "contact", "absolute",
+            for needle in ("https://", "contact", "absolute",
                            "enclosure_prefix", "moderation"):
                 ensure(needle in str(exc), "reports problem: " + needle)
 
@@ -2781,6 +2774,8 @@ def cmd_selftest() -> int:
                "channel title present")
         ensure(chan.findtext("{%s}author" % ITUNES_NS) == "a",
                "channel uses the configured public byline")
+        ensure(chan.find("{%s}owner" % ITUNES_NS) is None,
+               "deprecated public itunes:owner metadata omitted")
         items = chan.findall("item")
         titles = [i.findtext("title") for i in items]
         ensure(all(t != "Ghost Episode" for t in titles),
