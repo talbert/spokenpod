@@ -1108,6 +1108,56 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     return result
 
 
+def refresh_article_association_for_publish(
+        cfg: Config, session: requests.Session,
+        conn: sqlite3.Connection, pageid: int) -> sqlite3.Row:
+    """Recheck article linkage without changing prepared recording metadata.
+
+    The private backlog may wait years before publication. Commons backlinks
+    and article redirects can appear in the meantime, while the exact audio,
+    reader, license, and source revision must remain frozen from preparation.
+    """
+    row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    require(row is not None, "article recheck called for unknown pageid %d" % pageid)
+    try:
+        data = api_get(session, cfg.commons_api, {
+            "action": "query", "pageids": str(pageid), "prop": "globalusage",
+            "guprop": "url|namespace", "gunamespace": "0", "gulimit": "500"})
+    except EpisodeError as exc:
+        log.warning("article association recheck failed for %s: %s",
+                    row["commons_title"], exc)
+        return row
+    pages = data.get("query", {}).get("pages", [])
+    if not pages or pages[0].get("missing"):
+        return row
+    article, article_url = resolve_article(
+        cfg, session, pages[0], row["commons_title"])
+    if not article:
+        return row
+
+    old_article = (row["article_title"] or "").replace("_", " ").strip()
+    rev_id, rev_ts, rev_url = row["rev_id"], row["rev_ts"], row["rev_url"]
+    if not rev_id or article != old_article:
+        rev_id, rev_ts = choose_revision(
+            cfg, session, article,
+            row["first_upload_ts"] or row["upload_ts"] or row["cm_timestamp"] or "")
+        rev_url = ("https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
+                   if rev_id else None)
+    article_url = article_url or (
+        "https://en.wikipedia.org/wiki/" + quote(article.replace(" ", "_")))
+    with conn:
+        conn.execute(
+            "UPDATE episodes SET article_title=?,article_url=?,rev_id=?,rev_ts=?,"
+            " rev_url=?,updated_at=? WHERE pageid=?",
+            (article, article_url, rev_id, rev_ts, rev_url,
+             iso(utcnow()), pageid))
+    if article != old_article:
+        log.info("publication recheck linked %s -> %s", row["commons_title"], article)
+    result = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    ensure(result is not None, "article association recheck persisted for %d" % pageid)
+    return result
+
+
 def refresh_article_for_publish(cfg: Config, session: requests.Session,
                                 conn: sqlite3.Connection,
                                 pageid: int) -> sqlite3.Row:
@@ -1116,8 +1166,8 @@ def refresh_article_for_publish(cfg: Config, session: requests.Session,
     Commons recording metadata stays frozen at preparation time so a later
     file replacement cannot silently change the media that was transcoded.
     """
-    row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
-    require(row is not None, "publish refresh called for unknown pageid %d" % pageid)
+    row = refresh_article_association_for_publish(
+        cfg, session, conn, pageid)
     summary = row["summary"] or ""
     article_class = row["article_class"] or ""
     article = row["article_title"]
@@ -2675,6 +2725,41 @@ def cmd_selftest() -> int:
         finally:
             globals()["api_get"] = original_api_get
 
+    def t_publish_article_recheck():
+        cfg = cfg_holder["cfg"]
+        conn = cfg_holder["conn"]
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET first_upload_ts=?,article_title=NULL,"
+                " article_url=NULL,rev_id=NULL,rev_ts=NULL,rev_url=NULL"
+                " WHERE pageid=99", ("2026-01-02T03:04:05Z",))
+        original_api_get = globals()["api_get"]
+
+        def fake_api_get(session, endpoint, params):
+            if endpoint == cfg.commons_api:
+                return {"query": {"pages": [{"pageid": 99, "globalusage": [{
+                    "wiki": "en.wikipedia.org", "title": "Fresh_Upload_Article",
+                    "url": "https://en.wikipedia.org/wiki/Fresh_Upload_Article"}]}]}}
+            ensure(params.get("prop") == "revisions",
+                   "publication recheck only requests the recorded revision")
+            return {"query": {"pages": [{"pageid": 999, "revisions": [{
+                "revid": 7654321, "timestamp": "2026-01-01T12:00:00Z"}]}]}}
+
+        globals()["api_get"] = fake_api_get
+        try:
+            row = refresh_article_association_for_publish(
+                cfg, object(), conn, 99)
+            ensure(row["article_title"] == "Fresh Upload Article"
+                   and row["article_url"].endswith("/Fresh_Upload_Article"),
+                   "publication recheck picks up a delayed Commons backlink")
+            ensure(row["rev_id"] == 7654321
+                   and row["rev_url"].endswith("oldid=7654321"),
+                   "publication recheck pins the recorded article revision")
+            ensure(row["status"] == ST_DISCOVERED,
+                   "article recheck does not publish or re-transcode audio")
+        finally:
+            globals()["api_get"] = original_api_get
+
     cfg_holder: Dict[str, Any] = {}
 
     def t_db_and_drip():
@@ -2920,6 +3005,7 @@ def cmd_selftest() -> int:
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
     check("article association fallback", t_article_resolution)
+    check("publication article recheck", t_publish_article_recheck)
     if have_ffmpeg:
         check("ffmpeg transcode roundtrip", t_transcode_roundtrip)
         check("ffmpeg image ops", t_image_ops)

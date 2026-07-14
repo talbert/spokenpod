@@ -107,7 +107,9 @@ when recorded").
 Article association normally comes from Commons globalusage. For a brand-new
 recording whose backlink has not appeared yet, the pipeline derives a candidate
 from names such as `File:En-Super_Pac-Man-article.ogg` and accepts it only when
-the English Wikipedia API resolves that page.
+the English Wikipedia API resolves that page. Publication rechecks the
+association and recorded revision, so privately prepared audio does not rely on
+years-old link metadata before its article imagery is generated and embedded.
 
 Honest limits:
 
