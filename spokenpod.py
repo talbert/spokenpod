@@ -22,6 +22,8 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
     fetch     download original from upload.wikimedia.org, verify SHA-1
     transcode ffmpeg -> normalized mono MP3; ID3 chapters with images (mutagen)
     publish   mark published; feed/site/chapters are pure functions of the DB
+    repair    for 30 days, retry bounded missing article links without touching
+              published MP3 bytes, GUIDs, dates, or enclosure URLs
     render    chapters/*.json + feed.xml + index.html + archive.html (search)
               + episodes.json (atomic writes)
 
@@ -55,7 +57,8 @@ Security notes (CSS):
 Efficiency notes (KGF):
   * Full category scan is ~6 API requests; inventory uses batches of 50.
     Backlog transcoding is resumable and low-priority. Publication refreshes
-    current article metadata and historical imagery only for today's episodes.
+    current article metadata and historical imagery only for today's episodes
+    plus a bounded recent-publication repair queue.
   * Search is client-side over one cached episodes.json (~2.6k rows), so the
     server stays static files + one tiny WSGI app.
 """
@@ -80,7 +83,7 @@ import time
 import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from html.parser import HTMLParser
 from logging.handlers import RotatingFileHandler
@@ -100,7 +103,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -366,6 +369,12 @@ class Config:
         self.max_download_mb = getint("pipeline", "max_download_mb", 1000, 1, 5000)
         self.max_attempts = getint("pipeline", "max_attempts", 3, 1, 20)
         self.ffmpeg_timeout = getint("pipeline", "ffmpeg_timeout", 1800, 60, 21600)
+        self.repair_window_days = getint(
+            "pipeline", "repair_window_days", 30, 0, 365)
+        self.repair_per_refresh = getint(
+            "pipeline", "repair_per_refresh", 2, 0, 20)
+        self.repair_retry_hours = getint(
+            "pipeline", "repair_retry_hours", 24, 1, 168)
         self.feed_max_items = getint("pipeline", "feed_max_items", 0, 0, 100000)
         self.keep_originals = getbool("pipeline", "keep_originals", False)
         self.epoch_override = get("pipeline", "epoch", "")
@@ -1614,10 +1623,64 @@ def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
     return [candidates[i] for i in chosen]
 
 
+def repair_recent_published(cfg: Config, session: requests.Session,
+                            conn: sqlite3.Connection) -> Dict[str, int]:
+    """Retry delayed article links for recent publications only.
+
+    This intentionally updates database-backed site/feed metadata and image
+    files, but never opens or rewrites the already-public MP3. ``updated_at``
+    doubles as the last repair-attempt timestamp, avoiding a schema migration
+    and preventing every two-hour refresh from retrying the same episode.
+    """
+    stats = {"checked": 0, "completed": 0, "unresolved": 0, "failed": 0}
+    if cfg.repair_window_days <= 0 or cfg.repair_per_refresh <= 0:
+        return stats
+
+    now = iso(utcnow())
+    rows = conn.execute(
+        "SELECT * FROM episodes WHERE status=? AND published_at IS NOT NULL"
+        " AND (article_title IS NULL OR TRIM(article_title)=''"
+        " OR article_url IS NULL OR TRIM(article_url)='' OR rev_id IS NULL)"
+        " AND (julianday(?) - julianday(published_at)) BETWEEN 0 AND ?"
+        " AND (julianday(?) - julianday(updated_at))*24 >= ?"
+        " ORDER BY julianday(updated_at) ASC, julianday(published_at) ASC, pageid ASC"
+        " LIMIT ?",
+        (ST_PUBLISHED, now, cfg.repair_window_days, now,
+         cfg.repair_retry_hours, cfg.repair_per_refresh)).fetchall()
+
+    for before in rows:
+        stats["checked"] += 1
+        try:
+            after = refresh_article_for_publish(
+                cfg, session, conn, before["pageid"])
+        except (EpisodeError, requests.RequestException, OSError) as exc:
+            with conn:
+                conn.execute(
+                    "UPDATE episodes SET updated_at=? WHERE pageid=? AND status=?",
+                    (iso(utcnow()), before["pageid"], ST_PUBLISHED))
+            stats["failed"] += 1
+            log.warning("late article repair failed for %s: %s",
+                        before["commons_title"], exc)
+            continue
+
+        complete = bool(after["article_title"] and after["article_url"]
+                        and after["rev_id"])
+        if complete:
+            stats["completed"] += 1
+            log.info("late article repair completed: %s -> %s",
+                     before["commons_title"], after["article_title"])
+        else:
+            stats["unresolved"] += 1
+            log.info("late article repair still unresolved for %s",
+                     before["commons_title"])
+    return stats
+
+
 def select_and_publish(cfg: Config, session: requests.Session,
                        conn: sqlite3.Connection,
                        include_archive: bool = True) -> Dict[str, int]:
-    stats = {"new_published": 0, "archive_published": 0, "failed": 0}
+    stats = {"new_published": 0, "archive_published": 0, "failed": 0,
+             "repair_checked": 0, "repair_completed": 0}
     recover_stale_preparing(cfg, conn)
     recover_missing_prepared(cfg, conn)
 
@@ -1626,6 +1689,11 @@ def select_and_publish(cfg: Config, session: requests.Session,
             stats["new_published"] += 1
         else:
             stats["failed"] += 1
+
+    repairs = repair_recent_published(cfg, session, conn)
+    stats["repair_checked"] = repairs["checked"]
+    stats["repair_completed"] = repairs["completed"]
+    stats["failed"] += repairs["failed"]
 
     if not include_archive:
         return stats
@@ -2424,8 +2492,10 @@ def cmd_run(cfg: Config) -> int:
     render_chapters(cfg, conn)
     render_feed(cfg, conn)
     render_site(cfg, conn)
-    log.info("run complete: %d new-upload, %d archive published, %d failed",
-             stats["new_published"], stats["archive_published"], stats["failed"])
+    log.info("run complete: %d new-upload, %d archive published, "
+             "%d/%d late repairs completed, %d failed",
+             stats["new_published"], stats["archive_published"],
+             stats["repair_completed"], stats["repair_checked"], stats["failed"])
     return 0
 
 
@@ -2441,8 +2511,10 @@ def cmd_refresh(cfg: Config) -> int:
     render_chapters(cfg, conn)
     render_feed(cfg, conn)
     render_site(cfg, conn)
-    log.info("refresh complete: %d new-upload published, %d failed",
-             stats["new_published"], stats["failed"])
+    log.info("refresh complete: %d new-upload published, "
+             "%d/%d late repairs completed, %d failed",
+             stats["new_published"], stats["repair_completed"],
+             stats["repair_checked"], stats["failed"])
     return 0
 
 
@@ -2760,6 +2832,88 @@ def cmd_selftest() -> int:
         finally:
             globals()["api_get"] = original_api_get
 
+    def t_recent_published_repair_queue():
+        cfg = cfg_holder["cfg"]
+        conn = cfg_holder["conn"]
+        now = utcnow()
+        recent_pub = iso(now - timedelta(days=2))
+        old_pub = iso(now - timedelta(days=31))
+        retry_ready = iso(now - timedelta(hours=25))
+        retry_fresh = iso(now - timedelta(hours=1))
+        for pid in range(501, 506):
+            _fake_episode(conn, cfg, pid, "Repair %d" % pid,
+                          published=True, with_file=True)
+        with conn:
+            conn.executemany(
+                "UPDATE episodes SET article_title=NULL,article_url=NULL,"
+                " rev_id=NULL,rev_ts=NULL,rev_url=NULL,published_at=?,updated_at=?"
+                " WHERE pageid=?",
+                [(recent_pub, retry_ready, 501),
+                 (recent_pub, retry_ready, 502),
+                 (recent_pub, retry_ready, 503),
+                 (old_pub, retry_ready, 504),
+                 (recent_pub, retry_fresh, 505)])
+
+        before = {}
+        for pid in (501, 502):
+            row = conn.execute(
+                "SELECT mp3_file,mp3_bytes,published_at FROM episodes WHERE pageid=?",
+                (pid,)).fetchone()
+            path = os.path.join(cfg.audio_dir, row["mp3_file"])
+            before[pid] = (row["mp3_file"], row["mp3_bytes"],
+                           row["published_at"], open(path, "rb").read())
+
+        calls = []
+        original_refresh = globals()["refresh_article_for_publish"]
+
+        def fake_refresh(cfg_arg, session, conn_arg, pageid):
+            calls.append(pageid)
+            with conn_arg:
+                if pageid == 501:
+                    conn_arg.execute(
+                        "UPDATE episodes SET article_title=?,article_url=?,rev_id=?,"
+                        " rev_url=?,updated_at=? WHERE pageid=?",
+                        ("Repaired Article", "https://en.wikipedia.org/wiki/Repaired_Article",
+                         123456, "https://en.wikipedia.org/w/index.php?oldid=123456",
+                         iso(utcnow()), pageid))
+                else:
+                    conn_arg.execute(
+                        "UPDATE episodes SET updated_at=? WHERE pageid=?",
+                        (iso(utcnow()), pageid))
+            return conn_arg.execute(
+                "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+
+        globals()["refresh_article_for_publish"] = fake_refresh
+        try:
+            stats = repair_recent_published(cfg, object(), conn)
+            ensure(calls == [501, 502],
+                   "repair queue is oldest-first and bounded to two")
+            ensure(stats == {"checked": 2, "completed": 1,
+                             "unresolved": 1, "failed": 0},
+                   "repair queue reports completed and unresolved attempts")
+            calls.clear()
+            repair_recent_published(cfg, object(), conn)
+            ensure(calls == [503],
+                   "daily throttle skips the just-attempted unresolved row")
+        finally:
+            globals()["refresh_article_for_publish"] = original_refresh
+
+        for pid in (501, 502):
+            row = conn.execute(
+                "SELECT mp3_file,mp3_bytes,published_at FROM episodes WHERE pageid=?",
+                (pid,)).fetchone()
+            path = os.path.join(cfg.audio_dir, row["mp3_file"])
+            after = (row["mp3_file"], row["mp3_bytes"],
+                     row["published_at"], open(path, "rb").read())
+            ensure(after == before[pid],
+                   "late repair leaves public MP3 and publication identity unchanged")
+        ensure(conn.execute(
+            "SELECT article_title FROM episodes WHERE pageid=504").fetchone()[0] is None,
+            "episodes outside the 30-day window are ignored")
+        ensure(conn.execute(
+            "SELECT article_title FROM episodes WHERE pageid=505").fetchone()[0] is None,
+            "recently attempted episodes are throttled")
+
     cfg_holder: Dict[str, Any] = {}
 
     def t_db_and_drip():
@@ -3006,6 +3160,7 @@ def cmd_selftest() -> int:
     check("db + inventory + duration target", t_db_and_drip)
     check("article association fallback", t_article_resolution)
     check("publication article recheck", t_publish_article_recheck)
+    check("30-day published repair queue", t_recent_published_repair_queue)
     if have_ffmpeg:
         check("ffmpeg transcode roundtrip", t_transcode_roundtrip)
         check("ffmpeg image ops", t_image_ops)

@@ -110,6 +110,11 @@ from names such as `File:En-Super_Pac-Man-article.ogg` and accepts it only when
 the English Wikipedia API resolves that page. Publication rechecks the
 association and recorded revision, so privately prepared audio does not rely on
 years-old link metadata before its article imagery is generated and embedded.
+For the next 30 days, refresh jobs also revisit at most two recently published
+episodes whose article or recorded revision is still missing, with a 24-hour
+per-episode retry interval. A successful late repair regenerates site, feed,
+episode art, and chapter JSON metadata; it never modifies the published MP3,
+GUID, publication date, or enclosure URL.
 
 Honest limits:
 
@@ -225,8 +230,9 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   `prepare-backlog.sh` runs it at low CPU/I/O priority.
 * `status` shows inventory/preparation progress, today's duration, the next
   five drip picks, and exhausted-retry errors.
-* `refresh` scans Commons, immediately publishes new uploads, and re-renders
-  outputs without advancing the archive drip.
+* `refresh` scans Commons, immediately publishes new uploads, runs the bounded
+  30-day late-link repair queue, and re-renders outputs without advancing the
+  archive drip.
 * `run` does everything `refresh` does and selects prepared archive recordings
   close to the remaining `target_minutes_per_day`. New uploads always bypass
   the target and the archive safety ceiling.
@@ -237,7 +243,7 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * Idempotent target: repeated `run` calls count duration already published in
   the current UTC day; the earliest backlog item is always included to prevent
   duration matching from starving awkward recordings.
-* Feed/site are pure functions of the database; `selftest` (13 checks)
+* Feed/site are pure functions of the database; `selftest` (16 checks)
   verifies this plus injection-safety, drip math, transcode, image ops,
   extractor behavior, and chapters. Run it after any edit.
 
