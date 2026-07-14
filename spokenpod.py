@@ -14,8 +14,9 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
     prepare   enrich + download + transcode archive audio into private storage
     select    all genuinely-new uploads immediately; one daily archive batch
               targets total minutes already published in the current UTC day
-    enrich    imageinfo (url/sha1/license/reader/first-upload) + globalusage ->
-              article; enwiki extract + quality assessment; the article revision
+    enrich    imageinfo (url/sha1/license/reader/first-upload) + globalusage or
+              a verified filename fallback -> article; enwiki extract + quality;
+              the article revision
               current when the recording was first uploaded; that revision's
               images (Commons-hosted only), resized and self-hosted
     fetch     download original from upload.wikimedia.org, verify SHA-1
@@ -893,6 +894,41 @@ def commons_thumb_map(cfg: Config, session: requests.Session,
     return result
 
 
+def resolve_article(cfg: Config, session: requests.Session,
+                    commons_page: Dict[str, Any],
+                    commons_title: str) -> Tuple[Optional[str], Optional[str]]:
+    """Find the English article for a spoken recording.
+
+    Commons globalusage is authoritative when present. Brand-new recordings
+    may not be embedded in their article yet, so verify the filename-derived
+    title against enwiki rather than publishing without article metadata.
+    """
+    for use in (commons_page.get("globalusage") or []):
+        if use.get("wiki") == "en.wikipedia.org":
+            title = (use.get("title") or "").replace("_", " ").strip()
+            if title:
+                return title, use.get("url")
+
+    candidate = fallback_title(commons_title)
+    try:
+        data = api_get(session, cfg.enwiki_api, {
+            "action": "query", "titles": candidate, "redirects": "1",
+            "prop": "info", "inprop": "url"})
+    except EpisodeError as exc:
+        log.warning("article fallback lookup failed for %s: %s", candidate, exc)
+        return None, None
+    pages = data.get("query", {}).get("pages", [])
+    if not pages or pages[0].get("missing") or int(pages[0].get("ns", 0)) != 0:
+        return None, None
+    title = pages[0].get("title")
+    if not title:
+        return None, None
+    url = pages[0].get("fullurl") or (
+        "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")))
+    log.info("inferred article %s from recording filename %s", title, commons_title)
+    return title, url
+
+
 def download_small(cfg: Config, session: requests.Session, url: str,
                    dest: str, cap_mb: int = 40) -> None:
     host = urlparse(url).hostname or ""
@@ -1021,12 +1057,11 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         strip_html(ext.get("UsageTerms", "")) or "see file page for license"
     license_url = ext.get("LicenseUrl", "").strip()
 
-    article_title, article_url = None, None
-    for use in (page.get("globalusage") or []):
-        if use.get("wiki") == "en.wikipedia.org":
-            article_title = use.get("title")
-            article_url = use.get("url")
-            break
+    row = conn.execute("SELECT commons_title FROM episodes WHERE pageid=?",
+                       (pageid,)).fetchone()
+    require(row is not None, "enrich() called for unknown pageid %d" % pageid)
+    article_title, article_url = resolve_article(
+        cfg, session, page, row["commons_title"])
 
     summary, article_class = "", ""
     rev_id, rev_ts, rev_url = None, None, None
@@ -1046,9 +1081,6 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         if rev_id:
             rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
 
-    row = conn.execute("SELECT commons_title FROM episodes WHERE pageid=?",
-                       (pageid,)).fetchone()
-    require(row is not None, "enrich() called for unknown pageid %d" % pageid)
     base_title = article_title or fallback_title(row["commons_title"])
     episode_title = base_title
     clash = conn.execute(
@@ -2611,6 +2643,38 @@ def cmd_selftest() -> int:
                            "enclosure_prefix", "moderation"):
                 ensure(needle in str(exc), "reports problem: " + needle)
 
+    def t_article_resolution():
+        cfg = cfg_holder["cfg"]
+        calls = []
+        original_api_get = globals()["api_get"]
+
+        def fake_api_get(session, endpoint, params):
+            calls.append((endpoint, params))
+            return {"query": {"pages": [{
+                "pageid": 123, "ns": 0, "title": "Super Pac-Man",
+                "fullurl": "https://en.wikipedia.org/wiki/Super_Pac-Man"}]}}
+
+        globals()["api_get"] = fake_api_get
+        try:
+            title, url = resolve_article(
+                cfg, object(), {"globalusage": []},
+                "File:En-Super_Pac-Man-article.ogg")
+            ensure((title, url) == (
+                "Super Pac-Man", "https://en.wikipedia.org/wiki/Super_Pac-Man"),
+                "verified filename fallback resolves article")
+            ensure(calls and calls[0][1]["titles"] == "Super Pac-Man",
+                   "fallback verifies the derived title through enwiki")
+            calls.clear()
+            linked = {"globalusage": [{
+                "wiki": "en.wikipedia.org", "title": "Linked_Article",
+                "url": "https://en.wikipedia.org/wiki/Linked_Article"}]}
+            ensure(resolve_article(cfg, object(), linked, "File:Anything.ogg") == (
+                "Linked Article", "https://en.wikipedia.org/wiki/Linked_Article"),
+                "Commons globalusage remains authoritative")
+            ensure(not calls, "globalusage avoids the fallback API request")
+        finally:
+            globals()["api_get"] = original_api_get
+
     cfg_holder: Dict[str, Any] = {}
 
     def t_db_and_drip():
@@ -2855,6 +2919,7 @@ def cmd_selftest() -> int:
     check("article image extractor", t_extractor)
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
+    check("article association fallback", t_article_resolution)
     if have_ffmpeg:
         check("ffmpeg transcode roundtrip", t_transcode_roundtrip)
         check("ffmpeg image ops", t_image_ops)

@@ -104,6 +104,11 @@ local fair-use files by construction), at least `min_px` on their short side
 Episode notes link the exact revision permalink ("The article as it stood
 when recorded").
 
+Article association normally comes from Commons globalusage. For a brand-new
+recording whose backlink has not appeared yet, the pipeline derives a candidate
+from names such as `File:En-Super_Pac-Man-article.ogg` and accepts it only when
+the English Wikipedia API resolves that page.
+
 Honest limits:
 
 * **Chapter timing is arbitrary.** Images are spaced evenly across the
