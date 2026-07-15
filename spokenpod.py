@@ -308,6 +308,11 @@ def fallback_title(commons_title: str) -> str:
     return name or commons_title
 
 
+def normalize_episode_title(title: str) -> str:
+    """Turn MediaWiki URL-style underscores into display-title spaces."""
+    return re.sub(r"\s+", " ", (title or "").replace("_", " ")).strip()
+
+
 def best_class(assessments: Optional[Dict[str, Any]]) -> str:
     """Highest content-assessment class across WikiProjects (current rating,
     not the rating at recording time -- surfaced as such in the UI)."""
@@ -608,6 +613,21 @@ CREATE TABLE IF NOT EXISTS content_category_cache (
 """
 
 
+def normalize_stored_episode_titles(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        "SELECT pageid,episode_title FROM episodes"
+        " WHERE INSTR(COALESCE(episode_title,''),'_')>0").fetchall()
+    updates = [
+        (normalize_episode_title(row["episode_title"]), row["pageid"])
+        for row in rows]
+    if updates:
+        with conn:
+            conn.executemany(
+                "UPDATE episodes SET episode_title=? WHERE pageid=?", updates)
+        log.info("normalized spaces in %d stored episode title(s)", len(updates))
+    return len(updates)
+
+
 def db_connect(cfg: Config) -> sqlite3.Connection:
     conn = sqlite3.connect(cfg.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -631,6 +651,7 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
                        ("reviewed_at", "TEXT")):
         if name not in columns:
             conn.execute("ALTER TABLE episodes ADD COLUMN %s %s" % (name, decl))
+    normalize_stored_episode_titles(conn)
     return conn
 
 
@@ -1266,7 +1287,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         if rev_id:
             rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
 
-    base_title = article_title or fallback_title(row["commons_title"])
+    base_title = normalize_episode_title(
+        article_title or fallback_title(row["commons_title"]))
     episode_title = base_title
     clash = conn.execute(
         "SELECT COUNT(*) AS n FROM episodes WHERE episode_title=? AND pageid<>?",
@@ -3663,6 +3685,8 @@ def cmd_selftest() -> int:
                "ordinary Commons Artist credit is preserved")
         ensure(fallback_title("File:En-Elizabeth Needham-article.oga")
                == "Elizabeth Needham", "fallback title")
+        ensure(normalize_episode_title("The_Cat__in_the_Hat")
+               == "The Cat in the Hat", "stored title underscores become spaces")
         ensure(truncate("word " * 100, 30).endswith("…"), "truncate marks cuts")
 
     def t_contracts():
@@ -3911,6 +3935,15 @@ def cmd_selftest() -> int:
         with conn:  # pageid 2 has no mp3 file; put it back so later tests are clean
             conn.execute("UPDATE episodes SET status=?, published_at=NULL"
                          " WHERE pageid=2", (ST_DISCOVERED,))
+        _fake_episode(conn, cfg, 98, "Stored_Title_(example)",
+                      published=False, with_file=False)
+        ensure(normalize_stored_episode_titles(conn) == 1, "one legacy title migrated")
+        migrated = conn.execute(
+            "SELECT episode_title FROM episodes WHERE pageid=98").fetchone()[0]
+        ensure(migrated == "Stored Title (example)",
+               "database migration stores the human-readable title")
+        with conn:
+            conn.execute("DELETE FROM episodes WHERE pageid=98")
 
     def t_content_review_gate():
         cfg = cfg_holder["cfg"]
