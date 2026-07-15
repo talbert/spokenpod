@@ -91,6 +91,33 @@ checks UTC explicitly. It refreshes every two hours and releases one batch:
   >> /var/lib/spokenpod/prepare.out 2>&1
 ```
 
+## Content review
+
+Before an MP3 becomes public, SpokenPod checks the current article's visible
+Wikipedia categories and its title against conservative mature-content warning
+terms. Categories are useful screening signals, not authoritative labels: a
+match pauses the recording for a human decision and never automatically calls
+it explicit. Missing article links are held too, but linkage-only holds are
+automatically retried (five every two hours by default). If a link appears, the
+full screen runs again and a clean new upload can publish promptly. The archive
+selector fills the daily duration target from later clean recordings, so a hold
+does not block the batch.
+
+```
+python3 /opt/spokenpod/spokenpod.py \
+  -c /etc/spokenpod/config.ini review pending
+python3 /opt/spokenpod/spokenpod.py \
+  -c /etc/spokenpod/config.ini review approve PAGEID --explicit
+python3 /opt/spokenpod/spokenpod.py \
+  -c /etc/spokenpod/config.ini review approve PAGEID --clean
+python3 /opt/spokenpod/spokenpod.py \
+  -c /etc/spokenpod/config.ini review exclude PAGEID
+```
+
+An explicit approval adds an item-level podcast rating and uses the neutral show
+cover: article artwork and image chapters are not generated or embedded. An
+exclusion remains private and reversible with `review rescan PAGEID`.
+
 ## How images and chapters work (and their honest limits)
 
 For each episode the pipeline takes the **earliest** upload timestamp of the
@@ -230,6 +257,8 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   `prepare-backlog.sh` runs it at low CPU/I/O priority.
 * `status` shows inventory/preparation progress, today's duration, the next
   five drip picks, and exhausted-retry errors.
+* `review scan` screens the upcoming selection pool; `review pending` lists
+  held recordings and the exact title/category signals that triggered them.
 * `refresh` scans Commons, immediately publishes new uploads, runs the bounded
   30-day late-link repair queue, and re-renders outputs without advancing the
   archive drip.
@@ -243,7 +272,7 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * Idempotent target: repeated `run` calls count duration already published in
   the current UTC day; the earliest backlog item is always included to prevent
   duration matching from starving awkward recordings.
-* Feed/site are pure functions of the database; `selftest` (16 checks)
+* Feed/site are pure functions of the database; `selftest` (17 checks)
   verifies this plus injection-safety, drip math, transcode, image ops,
   extractor behavior, and chapters. Run it after any edit.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spokenpod 2.1 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+spokenpod 2.3 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
 into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
 with search, per-episode article imagery, and optional community votes/comments.
 
@@ -31,9 +31,10 @@ Companion: social_api.py (WSGI, mod_wsgi) serves votes + comments; the site
 degrades gracefully when it is absent.
 
 Design contracts (HDZ):
-  * Episode status is one of {discovered, preparing, prepared, published,
-    error, gone}; `prepared` audio is private and `published` audio exists in
-    the web directory with mp3_file/mp3_bytes/duration_s populated.
+  * Episode status is one of {discovered, preparing, prepared, review,
+    excluded, published, error, gone}; `prepared` audio is private and
+    `published` audio exists in the web directory with mp3_file/mp3_bytes/
+    duration_s populated.
   * Archive publishing is idempotent: runs count seconds already published
     today (UTC) and fill only the remaining target. `refresh` skips the archive
     selection entirely while still publishing every new upload.
@@ -103,7 +104,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.2.1"
+VERSION = "2.3.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -124,6 +125,30 @@ ST_PREPARED = "prepared"
 ST_PUBLISHED = "published"
 ST_ERROR = "error"
 ST_GONE = "gone"
+ST_REVIEW = "review"
+ST_EXCLUDED = "excluded"
+
+REVIEW_AUTO_CLEAN = "auto-clean"
+REVIEW_PENDING = "pending"
+REVIEW_APPROVED_CLEAN = "approved-clean"
+REVIEW_APPROVED_EXPLICIT = "approved-explicit"
+REVIEW_EXCLUDED = "excluded"
+REVIEW_READY = (REVIEW_AUTO_CLEAN, REVIEW_APPROVED_CLEAN,
+                REVIEW_APPROVED_EXPLICIT)
+
+DEFAULT_CONTENT_CATEGORY_TERMS = (
+    "human sexuality", "pornograph*", "sex position*", "sexual act*",
+    "sexual practice*", "sexual fetish*", "fetishism", "bdsm",
+    "genital*", "nudity", "erotic*", "masturbat*", "sexual slang",
+    "profanity", "obscenity", "vulgarity", "rape", "incest",
+)
+DEFAULT_CONTENT_TITLE_TERMS = (
+    "fuck", "sex", "bukkake", "handjob", "pegging", "pornograph*",
+    "masturbat*", "cock and ball torture", "breast torture",
+    "nipple stimulation", "urethral intercourse", "69 (sex position)",
+    "sexual", "fetish", "bdsm", "soggy biscuit",
+)
+FLAG_NO_ARTICLE = "No verified English Wikipedia article link"
 
 # Wikipedia content-assessment scale, best first. FL is the featured-list
 # analogue of FA; A sits between FA and GA per WP:ASSESS.
@@ -379,6 +404,26 @@ class Config:
         self.keep_originals = getbool("pipeline", "keep_originals", False)
         self.epoch_override = get("pipeline", "epoch", "")
 
+        # [content] -- category/title signals pause publication for a human
+        # decision. A match never automatically declares content explicit.
+        self.review_enabled = getbool("content", "review_enabled", True)
+        self.hold_without_article = getbool(
+            "content", "hold_without_article", True)
+        self.content_recheck_hours = getint(
+            "content", "recheck_without_article_hours", 2, 1, 168)
+        self.content_recheck_per_refresh = getint(
+            "content", "recheck_without_article_per_refresh", 5, 0, 50)
+        self.content_category_terms = [
+            line.strip() for line in get(
+                "content", "category_terms",
+                "\n".join(DEFAULT_CONTENT_CATEGORY_TERMS)).splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+        self.content_title_terms = [
+            line.strip() for line in get(
+                "content", "title_terms",
+                "\n".join(DEFAULT_CONTENT_TITLE_TERMS)).splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
         # [images] -- article imagery from the recorded revision
         self.img_enabled = getbool("images", "enabled", True)
         self.img_max = getint("images", "max_images", 12, 0, 40)
@@ -487,6 +532,12 @@ CREATE TABLE IF NOT EXISTS episodes (
     images_json     TEXT,                   -- [{file,page,img,cap}, ...]
     has_art         INTEGER NOT NULL DEFAULT 0,
     episode_title   TEXT,
+    -- listener-safety review (matches pause for a human decision)
+    explicit        INTEGER NOT NULL DEFAULT 0,
+    content_review  TEXT    NOT NULL DEFAULT '',
+    content_flags_json TEXT,
+    content_categories_json TEXT,
+    reviewed_at     TEXT,
     -- output
     mp3_file        TEXT, mp3_bytes INTEGER, duration_s REAL,
     prepared_at     TEXT, published_at TEXT,
@@ -507,7 +558,12 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(episodes)")}
     for name, decl in (("source_duration_s", "REAL"),
-                       ("prepared_at", "TEXT")):
+                       ("prepared_at", "TEXT"),
+                       ("explicit", "INTEGER NOT NULL DEFAULT 0"),
+                       ("content_review", "TEXT NOT NULL DEFAULT ''"),
+                       ("content_flags_json", "TEXT"),
+                       ("content_categories_json", "TEXT"),
+                       ("reviewed_at", "TEXT")):
         if name not in columns:
             conn.execute("ALTER TABLE episodes ADD COLUMN %s %s" % (name, decl))
     return conn
@@ -1167,16 +1223,170 @@ def refresh_article_association_for_publish(
     return result
 
 
+def _content_text(text: str) -> str:
+    """Normalize Wikipedia titles/categories for conservative term matching."""
+    return re.sub(r"\s+", " ", (text or "").replace("_", " ").casefold()).strip()
+
+
+def content_term_matches(text: str, pattern: str) -> bool:
+    """Match a whole term; a trailing ``*`` extends the final word."""
+    normalized = _content_text(text)
+    term = _content_text(pattern)
+    if not normalized or not term:
+        return False
+    expression = re.escape(term).replace(r"\*", r"[a-z0-9]*")
+    return re.search(r"(?<![a-z0-9])" + expression +
+                     r"(?![a-z0-9])", normalized) is not None
+
+
+def fetch_article_categories(cfg: Config, session: requests.Session,
+                             article: str) -> List[str]:
+    """Return all non-hidden categories on the current English article."""
+    categories: List[str] = []
+    cont: Dict[str, str] = {}
+    while True:
+        params: Dict[str, Any] = {
+            "action": "query", "titles": article, "redirects": "1",
+            "prop": "categories", "clshow": "!hidden", "cllimit": "max"}
+        params.update(cont)
+        data = api_get(session, cfg.enwiki_api, params)
+        pages = data.get("query", {}).get("pages", [])
+        if not pages or pages[0].get("missing"):
+            raise EpisodeError("article no longer resolves: " + article)
+        categories.extend(
+            cat.get("title", "") for cat in pages[0].get("categories", [])
+            if cat.get("title"))
+        continuation = data.get("continue")
+        if not continuation:
+            break
+        cont = {str(k): str(v) for k, v in continuation.items()}
+    return sorted(set(categories), key=str.casefold)
+
+
+def screen_episode_content(cfg: Config, session: requests.Session,
+                           conn: sqlite3.Connection, pageid: int,
+                           force: bool = False) -> sqlite3.Row:
+    """Pause a prepared episode when title/category signals need review.
+
+    Signals are deliberately not classifications: only a human can choose
+    clean, explicit, or excluded. API failures propagate so they are retried
+    instead of being mistaken for a clean result.
+    """
+    row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    require(row is not None, "content screen called for unknown pageid %d" % pageid)
+    if not cfg.review_enabled:
+        return row
+    row = refresh_article_association_for_publish(cfg, session, conn, pageid)
+    if row["content_review"] in (REVIEW_APPROVED_CLEAN,
+                                  REVIEW_APPROVED_EXPLICIT):
+        return row
+    if row["content_review"] == REVIEW_AUTO_CLEAN and not force:
+        return row
+
+    flags: List[str] = []
+    article = (row["article_title"] or "").strip()
+    categories: List[str] = []
+    if not article:
+        if cfg.hold_without_article:
+            flags.append(FLAG_NO_ARTICLE)
+    else:
+        categories = fetch_article_categories(cfg, session, article)
+
+    title_sources = [row["episode_title"] or "", article,
+                     fallback_title(row["commons_title"])]
+    for pattern in cfg.content_title_terms:
+        if any(content_term_matches(title, pattern) for title in title_sources):
+            flags.append("Title term: %s" % pattern)
+    for category in categories:
+        for pattern in cfg.content_category_terms:
+            if content_term_matches(category.removeprefix("Category:"), pattern):
+                flags.append("Category: %s (matched %s)" %
+                             (category.removeprefix("Category:"), pattern))
+
+    flags = list(dict.fromkeys(flags))
+    now = iso(utcnow())
+    review = REVIEW_PENDING if flags else REVIEW_AUTO_CLEAN
+    status = (ST_REVIEW if flags else
+              ST_PREPARED if row["status"] == ST_REVIEW else row["status"])
+    with conn:
+        conn.execute(
+            "UPDATE episodes SET status=?,explicit=0,content_review=?,"
+            " content_flags_json=?,content_categories_json=?,reviewed_at=?,"
+            " updated_at=? WHERE pageid=?",
+            (status, review,
+             json.dumps(flags, ensure_ascii=False) if flags else None,
+             json.dumps(categories, ensure_ascii=False) if categories else None,
+             now, now, pageid))
+    result = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    ensure(result is not None, "content screen persisted for %d" % pageid)
+    if flags:
+        log.warning("content review hold: %s -- %s",
+                    result["episode_title"], "; ".join(flags))
+    else:
+        log.info("content screen clean: %s", result["episode_title"])
+    return result
+
+
+def recheck_missing_article_reviews(cfg: Config, session: requests.Session,
+                                    conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Retry linkage-only holds; mature-content signals remain manual."""
+    stats: Dict[str, Any] = {
+        "checked": 0, "released": 0, "still_held": 0,
+        "failed": 0, "released_new": []}
+    if (not cfg.review_enabled or
+            cfg.content_recheck_per_refresh <= 0):
+        return stats
+    now = iso(utcnow())
+    rows = conn.execute(
+        "SELECT * FROM episodes WHERE status=? AND content_review=?"
+        " AND content_flags_json=?"
+        " AND (reviewed_at IS NULL OR"
+        " (julianday(?) - julianday(reviewed_at))*24 >= ?)"
+        " ORDER BY reviewed_at,pageid LIMIT ?",
+        (ST_REVIEW, REVIEW_PENDING, json.dumps([FLAG_NO_ARTICLE]),
+         now, cfg.content_recheck_hours,
+         cfg.content_recheck_per_refresh)).fetchall()
+    for before in rows:
+        stats["checked"] += 1
+        try:
+            after = screen_episode_content(
+                cfg, session, conn, before["pageid"], force=True)
+        except (EpisodeError, ContractViolation, requests.RequestException,
+                OSError) as exc:
+            with conn:
+                conn.execute(
+                    "UPDATE episodes SET reviewed_at=?,updated_at=? WHERE pageid=?",
+                    (iso(utcnow()), iso(utcnow()), before["pageid"]))
+            stats["failed"] += 1
+            log.warning("content-link recheck failed for %s: %s",
+                        before["commons_title"], exc)
+            continue
+        if after["status"] == ST_PREPARED:
+            stats["released"] += 1
+            if after["is_new_upload"]:
+                stats["released_new"].append(after["pageid"])
+            log.info("content-link hold released: %s -> %s",
+                     before["commons_title"], after["article_title"])
+        else:
+            stats["still_held"] += 1
+    return stats
+
+
 def refresh_article_for_publish(cfg: Config, session: requests.Session,
                                 conn: sqlite3.Connection,
-                                pageid: int) -> sqlite3.Row:
+                                pageid: int,
+                                association_checked: bool = False,
+                                allow_images: bool = True) -> sqlite3.Row:
     """Refresh current article text/rating and build historical imagery.
 
     Commons recording metadata stays frozen at preparation time so a later
     file replacement cannot silently change the media that was transcoded.
     """
-    row = refresh_article_association_for_publish(
-        cfg, session, conn, pageid)
+    row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    require(row is not None, "article refresh called for unknown pageid %d" % pageid)
+    if not association_checked:
+        row = refresh_article_association_for_publish(
+            cfg, session, conn, pageid)
     summary = row["summary"] or ""
     article_class = row["article_class"] or ""
     article = row["article_title"]
@@ -1195,7 +1405,7 @@ def refresh_article_for_publish(cfg: Config, session: requests.Session,
 
     images: List[Dict[str, str]] = []
     has_art = 0
-    if cfg.img_enabled and article:
+    if allow_images and cfg.img_enabled and article:
         try:
             images, has_art = process_images(
                 cfg, session, pageid, article, row["rev_id"])
@@ -1318,6 +1528,8 @@ def build_chapter_list(cfg: Config, row: sqlite3.Row) -> List[Dict[str, Any]]:
     """Evenly spaced image chapters across the episode. Timing is arbitrary
     by necessity: nothing maps article sections to audio positions without
     speech alignment, so this is a slideshow, not a table of contents."""
+    if row["explicit"]:
+        return []
     try:
         images = json.loads(row["images_json"] or "[]")
     except (ValueError, TypeError):
@@ -1509,7 +1721,12 @@ def publish_prepared(cfg: Config, session: requests.Session,
         require(bool(row["mp3_file"]), "prepared row records an MP3 filename")
         require(float(row["duration_s"] or 0) > 0, "prepared duration is positive")
 
-        row = refresh_article_for_publish(cfg, session, conn, pageid)
+        row = screen_episode_content(cfg, session, conn, pageid, force=True)
+        if row["status"] == ST_REVIEW:
+            return False
+        row = refresh_article_for_publish(
+            cfg, session, conn, pageid, association_checked=True,
+            allow_images=not bool(row["explicit"]))
         staged, public = _media_paths(cfg, row)
         if os.path.isfile(staged):
             os.replace(staged, public)
@@ -1540,10 +1757,22 @@ def process_episode(cfg: Config, session: requests.Session,
 
 
 def pick_new_uploads(cfg: Config, conn: sqlite3.Connection) -> List[int]:
-    rows = conn.execute(
-        "SELECT pageid FROM episodes WHERE is_new_upload=1 AND status IN (?,?)"
-        " AND attempts < ? ORDER BY cm_timestamp ASC",
-        (ST_DISCOVERED, ST_ERROR, cfg.max_attempts)).fetchall()
+    if cfg.review_enabled:
+        placeholders = ",".join("?" for _ in REVIEW_READY)
+        rows = conn.execute(
+            "SELECT pageid FROM episodes WHERE is_new_upload=1 AND"
+            " ((status IN (?,?) AND attempts < ?) OR"
+            " (status=? AND content_review IN (%s)))"
+            " ORDER BY cm_timestamp ASC" % placeholders,
+            (ST_DISCOVERED, ST_ERROR, cfg.max_attempts, ST_PREPARED) +
+            REVIEW_READY).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT pageid FROM episodes WHERE is_new_upload=1 AND"
+            " ((status IN (?,?) AND attempts < ?) OR status=?)"
+            " ORDER BY cm_timestamp ASC",
+            (ST_DISCOVERED, ST_ERROR, cfg.max_attempts,
+             ST_PREPARED)).fetchall()
     return [r["pageid"] for r in rows]
 
 
@@ -1572,10 +1801,50 @@ def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
 
 
 def prepared_archive_rows(cfg: Config, conn: sqlite3.Connection) -> List[sqlite3.Row]:
+    if not cfg.review_enabled:
+        return conn.execute(
+            "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
+            " AND duration_s>0 ORDER BY drip_rank ASC LIMIT ?",
+            (ST_PREPARED, cfg.selection_pool)).fetchall()
+    placeholders = ",".join("?" for _ in REVIEW_READY)
     return conn.execute(
         "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
-        " AND duration_s>0 ORDER BY drip_rank ASC LIMIT ?",
-        (ST_PREPARED, cfg.selection_pool)).fetchall()
+        " AND duration_s>0 AND content_review IN (%s)"
+        " ORDER BY drip_rank ASC LIMIT ?" % placeholders,
+        (ST_PREPARED,) + REVIEW_READY + (cfg.selection_pool,)).fetchall()
+
+
+def screen_prepared_archive_pool(cfg: Config, session: requests.Session,
+                                 conn: sqlite3.Connection) -> Dict[str, int]:
+    """Screen enough early prepared rows to keep the selection pool full."""
+    stats = {"clean": 0, "held": 0, "failed": 0}
+    if not cfg.review_enabled:
+        return stats
+    attempted = set()
+    while True:
+        rows = conn.execute(
+            "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
+            " AND duration_s>0 ORDER BY drip_rank ASC LIMIT ?",
+            (ST_PREPARED, cfg.selection_pool)).fetchall()
+        unscreened = [row for row in rows
+                      if not row["content_review"]
+                      and row["pageid"] not in attempted]
+        if not unscreened:
+            break
+        for row in unscreened:
+            attempted.add(row["pageid"])
+            try:
+                result = screen_episode_content(
+                    cfg, session, conn, row["pageid"])
+                if result["status"] == ST_REVIEW:
+                    stats["held"] += 1
+                else:
+                    stats["clean"] += 1
+            except (EpisodeError, ContractViolation, requests.RequestException,
+                    OSError) as exc:
+                _mark_episode_error(conn, row["pageid"], exc)
+                stats["failed"] += 1
+    return stats
 
 
 def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
@@ -1652,7 +1921,8 @@ def repair_recent_published(cfg: Config, session: requests.Session,
         stats["checked"] += 1
         try:
             after = refresh_article_for_publish(
-                cfg, session, conn, before["pageid"])
+                cfg, session, conn, before["pageid"],
+                allow_images=not bool(before["explicit"]))
         except (EpisodeError, requests.RequestException, OSError) as exc:
             with conn:
                 conn.execute(
@@ -1679,7 +1949,8 @@ def repair_recent_published(cfg: Config, session: requests.Session,
 def select_and_publish(cfg: Config, session: requests.Session,
                        conn: sqlite3.Connection,
                        include_archive: bool = True) -> Dict[str, int]:
-    stats = {"new_published": 0, "archive_published": 0, "failed": 0,
+    stats = {"new_published": 0, "archive_published": 0, "held": 0, "failed": 0,
+             "review_checked": 0, "review_released": 0,
              "repair_checked": 0, "repair_completed": 0}
     recover_stale_preparing(cfg, conn)
     recover_missing_prepared(cfg, conn)
@@ -1688,7 +1959,21 @@ def select_and_publish(cfg: Config, session: requests.Session,
         if process_episode(cfg, session, conn, pid):
             stats["new_published"] += 1
         else:
-            stats["failed"] += 1
+            row = conn.execute(
+                "SELECT status FROM episodes WHERE pageid=?", (pid,)).fetchone()
+            stats["held" if row and row["status"] == ST_REVIEW else "failed"] += 1
+
+    review_repairs = recheck_missing_article_reviews(cfg, session, conn)
+    stats["review_checked"] = review_repairs["checked"]
+    stats["review_released"] = review_repairs["released"]
+    stats["failed"] += review_repairs["failed"]
+    for pid in review_repairs["released_new"]:
+        if publish_prepared(cfg, session, conn, pid):
+            stats["new_published"] += 1
+        else:
+            row = conn.execute(
+                "SELECT status FROM episodes WHERE pageid=?", (pid,)).fetchone()
+            stats["held" if row and row["status"] == ST_REVIEW else "failed"] += 1
 
     repairs = repair_recent_published(cfg, session, conn)
     stats["repair_checked"] = repairs["checked"]
@@ -1715,6 +2000,9 @@ def select_and_publish(cfg: Config, session: requests.Session,
     tried = set()
     batch: List[sqlite3.Row] = []
     while True:
+        screened = screen_prepared_archive_pool(cfg, session, conn)
+        stats["held"] += screened["held"]
+        stats["failed"] += screened["failed"]
         rows = prepared_archive_rows(cfg, conn)
         batch = choose_duration_batch(
             rows, needed_seconds, min_needed, max_remaining)
@@ -1738,7 +2026,11 @@ def select_and_publish(cfg: Config, session: requests.Session,
         if publish_prepared(cfg, session, conn, row["pageid"]):
             stats["archive_published"] += 1
         else:
-            stats["failed"] += 1
+            current = conn.execute(
+                "SELECT status FROM episodes WHERE pageid=?",
+                (row["pageid"],)).fetchone()
+            stats["held" if current and current["status"] == ST_REVIEW
+                  else "failed"] += 1
     return stats
 
 
@@ -1892,13 +2184,16 @@ def render_feed(cfg: Config, conn: sqlite3.Connection) -> str:
         _sub(item, "{%s}duration" % ITUNES_NS, hms(float(r["duration_s"] or 0)))
         if r["artist"]:
             _sub(item, "{%s}author" % ITUNES_NS, r["artist"])
+        _sub(item, "{%s}explicit" % ITUNES_NS,
+             "true" if r["explicit"] else "false")
         _sub(item, "{%s}episodeType" % ITUNES_NS, "full")
         art_path = os.path.join(cfg.ep_art_dir, "%d.jpg" % r["pageid"])
-        if cfg.episode_images and r["has_art"] and os.path.isfile(art_path):
+        if (not r["explicit"] and cfg.episode_images and r["has_art"]
+                and os.path.isfile(art_path)):
             _sub(item, "{%s}image" % ITUNES_NS, attrib={
                 "href": cfg.base_url + "/art/episodes/%d.jpg" % r["pageid"]})
         chapters_path = os.path.join(cfg.chapters_dir, "%d.json" % r["pageid"])
-        if os.path.isfile(chapters_path):
+        if not r["explicit"] and os.path.isfile(chapters_path):
             _sub(item, "{%s}chapters" % PODCAST_NS, attrib={
                 "url": cfg.base_url + "/chapters/%d.json" % r["pageid"],
                 "type": "application/json+chapters"})
@@ -2196,6 +2491,8 @@ def _masthead(cfg: Config, total: int) -> str:
 
 def _entry_media(cfg: Config, r: sqlite3.Row, e) -> Tuple[str, str]:
     """Returns (data-chapters attribute, media HTML) for an episode entry."""
+    if r["explicit"]:
+        return "", ""
     chapters = build_chapter_list(cfg, r)
     if chapters:
         client = [{"t": round(c["start"], 1), "s": e(c["img"]),
@@ -2224,8 +2521,13 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
         audio_href = "audio/" + quote(r["mp3_file"])
         headlink = r["article_url"] or r["desc_url"] or audio_href
         chapters_attr, media = _entry_media(cfg, r, e)
-        badge = ("<span class=\"badge\">%s</span>" % e(r["article_class"])) \
-            if r["article_class"] else ""
+        badges = []
+        if r["explicit"]:
+            badges.append("<span class=\"badge\">EXPLICIT</span>")
+        if r["article_class"]:
+            badges.append("<span class=\"badge\">%s</span>" %
+                          e(r["article_class"]))
+        badge = "".join(badges)
         meta = "%sread by <b>%s</b> · recorded %s · %s · %.1f MB" % (
             badge, e(r["artist"] or "a volunteer"), e(recorded_when(r)),
             hms(float(r["duration_s"] or 0)), (r["mp3_bytes"] or 0) / 1048576.0)
@@ -2336,9 +2638,10 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
             "rec": (r["first_upload_ts"] or r["upload_ts"] or "")[:10],
             "pub": (r["published_at"] or "")[:10],
             "mp3": "audio/" + quote(r["mp3_file"]),
-            "art": int(bool(r["has_art"])),
-            "img": imgs[0]["img"] if imgs else "",
-            "ni": len(imgs),
+            "explicit": int(bool(r["explicit"])),
+            "art": int(bool(r["has_art"])) if not r["explicit"] else 0,
+            "img": imgs[0]["img"] if imgs and not r["explicit"] else "",
+            "ni": len(imgs) if not r["explicit"] else 0,
             "article": r["article_url"] or "",
             "rev": r["rev_url"] or "",
             "sum": truncate(r["summary"] or "", 180)})
@@ -2492,9 +2795,11 @@ def cmd_run(cfg: Config) -> int:
     render_chapters(cfg, conn)
     render_feed(cfg, conn)
     render_site(cfg, conn)
-    log.info("run complete: %d new-upload, %d archive published, "
-             "%d/%d late repairs completed, %d failed",
+    log.info("run complete: %d new-upload, %d archive published, %d held, "
+             "%d/%d link holds released, %d/%d late repairs completed, %d failed",
              stats["new_published"], stats["archive_published"],
+             stats["held"],
+             stats["review_released"], stats["review_checked"],
              stats["repair_completed"], stats["repair_checked"], stats["failed"])
     return 0
 
@@ -2511,10 +2816,11 @@ def cmd_refresh(cfg: Config) -> int:
     render_chapters(cfg, conn)
     render_feed(cfg, conn)
     render_site(cfg, conn)
-    log.info("refresh complete: %d new-upload published, "
-             "%d/%d late repairs completed, %d failed",
-             stats["new_published"], stats["repair_completed"],
-             stats["repair_checked"], stats["failed"])
+    log.info("refresh complete: %d new-upload published, %d held, "
+             "%d/%d link holds released, %d/%d late repairs completed, %d failed",
+             stats["new_published"], stats["held"],
+             stats["review_released"], stats["review_checked"],
+             stats["repair_completed"], stats["repair_checked"], stats["failed"])
     return 0
 
 
@@ -2525,6 +2831,99 @@ def cmd_rebuild(cfg: Config) -> int:
     render_feed(cfg, conn)
     render_site(cfg, conn)
     return 0
+
+
+def _review_flags(row: sqlite3.Row) -> List[str]:
+    try:
+        return list(json.loads(row["content_flags_json"] or "[]"))
+    except (TypeError, ValueError):
+        return []
+
+
+def print_pending_reviews(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        "SELECT * FROM episodes WHERE status=? ORDER BY reviewed_at,pageid",
+        (ST_REVIEW,)).fetchall()
+    if not rows:
+        print("No episodes are awaiting content review.")
+        return 0
+    for row in rows:
+        duration = ("  " + hms(float(row["duration_s"]))) \
+            if row["duration_s"] else ""
+        print("#%d%s  %s" % (
+            row["pageid"], duration,
+            row["episode_title"] or fallback_title(row["commons_title"])))
+        if row["article_url"]:
+            print("    " + row["article_url"])
+        for flag in _review_flags(row):
+            print("    " + flag)
+    return len(rows)
+
+
+def cmd_review(cfg: Config, action: str, pageid: int = 0,
+               explicit: Optional[bool] = None) -> int:
+    cfg.ensure_dirs()
+    lock = acquire_lock(cfg)  # noqa: F841
+    conn = db_connect(cfg)
+    if action == "pending":
+        print_pending_reviews(conn)
+        return 0
+    if action == "scan":
+        stats = screen_prepared_archive_pool(
+            cfg, build_session(cfg), conn)
+        print("Content screen: %d clean, %d held, %d failed." %
+              (stats["clean"], stats["held"], stats["failed"]))
+        print_pending_reviews(conn)
+        return 1 if stats["failed"] else 0
+
+    row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+    if not row:
+        raise FatalError("unknown episode pageid: %d" % pageid)
+    if action == "approve":
+        if row["status"] != ST_REVIEW:
+            raise FatalError("episode %d is not awaiting review" % pageid)
+        require(explicit is not None, "approval needs an explicit/clean choice")
+        review = (REVIEW_APPROVED_EXPLICIT if explicit
+                  else REVIEW_APPROVED_CLEAN)
+        now = iso(utcnow())
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,explicit=?,content_review=?,"
+                " reviewed_at=?,last_error=NULL,updated_at=? WHERE pageid=?",
+                (ST_PREPARED, int(explicit), review, now, now, pageid))
+        print("Approved #%d as %s; it is eligible for the next publication run." %
+              (pageid, "explicit" if explicit else "clean"))
+        return 0
+    if action == "exclude":
+        if row["status"] not in (ST_REVIEW, ST_PREPARED):
+            raise FatalError("episode %d cannot be excluded from status %s" %
+                             (pageid, row["status"]))
+        now = iso(utcnow())
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,explicit=0,content_review=?,"
+                " reviewed_at=?,updated_at=? WHERE pageid=?",
+                (ST_EXCLUDED, REVIEW_EXCLUDED, now, now, pageid))
+        print("Excluded #%d from publication; its private MP3 was retained." % pageid)
+        return 0
+    if action == "rescan":
+        if row["status"] not in (ST_REVIEW, ST_EXCLUDED, ST_PREPARED):
+            raise FatalError("episode %d cannot be rescanned from status %s" %
+                             (pageid, row["status"]))
+        now = iso(utcnow())
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,explicit=0,content_review='',"
+                " content_flags_json=NULL,content_categories_json=NULL,"
+                " reviewed_at=NULL,updated_at=? WHERE pageid=?",
+                (ST_PREPARED, now, pageid))
+        result = screen_episode_content(
+            cfg, build_session(cfg), conn, pageid, force=True)
+        print("Rescan #%d: %s" % (pageid, result["content_review"]))
+        if result["status"] == ST_REVIEW:
+            print_pending_reviews(conn)
+        return 0
+    raise FatalError("unknown review action: " + action)
 
 
 def cmd_status(cfg: Config) -> int:
@@ -2538,15 +2937,16 @@ def cmd_status(cfg: Config) -> int:
     if with_images:
         print("  published with images: %d" % with_images)
     pend = conn.execute(
-        "SELECT COUNT(*) n FROM episodes WHERE status IN (?,?,?,?)"
+        "SELECT COUNT(*) n FROM episodes WHERE status IN (?,?,?,?,?)"
         " AND is_new_upload=0",
-        (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR)).fetchone()["n"]
+        (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR,
+         ST_REVIEW)).fetchone()["n"]
     totals = inventory_totals(cfg, conn)
     if pend:
         backlog_seconds = float(conn.execute(
             "SELECT COALESCE(SUM(COALESCE(duration_s,source_duration_s,0)),0) seconds"
-            " FROM episodes WHERE is_new_upload=0 AND status IN (?,?,?,?)",
-            (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR)
+            " FROM episodes WHERE is_new_upload=0 AND status IN (?,?,?,?,?)",
+            (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR, ST_REVIEW)
         ).fetchone()["seconds"] or 0)
         known_days = backlog_seconds / max(60.0, cfg.target_minutes_per_day * 60.0)
         print("  archive backlog: %d (~%.1f years of inventoried audio at %d min/day)"
@@ -2576,13 +2976,9 @@ def cmd_status(cfg: Config) -> int:
         float(prepared["bytes"] or 0) / 1073741824.0,
         shutil.disk_usage(cfg.data_dir).free / 1073741824.0))
     print("\n  next 5 in the drip:")
-    for row in conn.execute(
-            "SELECT commons_title,status,COALESCE(duration_s,source_duration_s) duration"
-            " FROM episodes WHERE is_new_upload=0 AND status IN (?,?,?,?)"
-            " AND attempts < ? ORDER BY drip_rank ASC LIMIT 5",
-            (ST_DISCOVERED, ST_PREPARING, ST_PREPARED, ST_ERROR,
-             cfg.max_attempts)):
-        duration = " (%s)" % hms(float(row["duration"])) if row["duration"] else ""
+    for row in prepared_archive_rows(cfg, conn)[:5]:
+        value = row["duration_s"] or row["source_duration_s"]
+        duration = " (%s)" % hms(float(value)) if value else ""
         print("    %s [%s]%s" % (row["commons_title"], row["status"], duration))
     errs = conn.execute(
         "SELECT commons_title, last_error FROM episodes WHERE status=? AND"
@@ -2671,15 +3067,17 @@ def _fake_episode(conn: sqlite3.Connection, cfg: "Config", pid: int, title: str,
         conn.execute(
             "INSERT INTO episodes (pageid, commons_title, cm_timestamp, is_new_upload,"
             " drip_rank, status, episode_title, artist, license_name, summary,"
-            " article_class, first_upload_ts, images_json, has_art,"
-            " mp3_file, mp3_bytes, duration_s, published_at, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " article_class, first_upload_ts, images_json, has_art,explicit,"
+            " content_review,mp3_file,mp3_bytes,duration_s,published_at,"
+            " created_at,updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pid, "File:%s.ogg" % title, now, kw.get("is_new", 0),
              kw.get("rank", random.random()),
              ST_PUBLISHED if published else ST_DISCOVERED,
              title, kw.get("artist", "Reader"), "CC BY-SA 4.0",
              kw.get("summary", "A summary."), kw.get("cls", ""),
-             now, imgs_json, has_art,
+             now, imgs_json, has_art, int(bool(kw.get("explicit", 0))),
+             kw.get("content_review", ""),
              mp3, 128 if with_file else None,
              61.0 if with_file else None, now if published else None, now, now))
 
@@ -2866,7 +3264,7 @@ def cmd_selftest() -> int:
         calls = []
         original_refresh = globals()["refresh_article_for_publish"]
 
-        def fake_refresh(cfg_arg, session, conn_arg, pageid):
+        def fake_refresh(cfg_arg, session, conn_arg, pageid, **kwargs):
             calls.append(pageid)
             with conn_arg:
                 if pageid == 501:
@@ -2945,8 +3343,10 @@ def cmd_selftest() -> int:
         with conn:
             for pid, duration in ((2, 300.0), (4, 1140.0),
                                   (1, 900.0), (3, 600.0)):
-                conn.execute("UPDATE episodes SET status=?,duration_s=? WHERE pageid=?",
-                             (ST_PREPARED, duration, pid))
+                conn.execute(
+                    "UPDATE episodes SET status=?,duration_s=?,content_review=?"
+                    " WHERE pageid=?",
+                    (ST_PREPARED, duration, REVIEW_AUTO_CLEAN, pid))
         rows = prepared_archive_rows(cfg, conn)
         chosen = choose_duration_batch(rows, 1800, 1, 12)
         ensure([row["pageid"] for row in chosen] == [2, 1, 3],
@@ -2966,6 +3366,80 @@ def cmd_selftest() -> int:
         with conn:  # pageid 2 has no mp3 file; put it back so later tests are clean
             conn.execute("UPDATE episodes SET status=?, published_at=NULL"
                          " WHERE pageid=2", (ST_DISCOVERED,))
+
+    def t_content_review_gate():
+        cfg = cfg_holder["cfg"]
+        conn = cfg_holder["conn"]
+        for pid, title in ((701, "A Plain Article"),
+                           (702, "A Category Signal"),
+                           (703, "Fuck: A Book Title")):
+            _fake_episode(conn, cfg, pid, title, published=False,
+                          with_file=False, rank=0.95 + pid / 100000.0)
+            with conn:
+                conn.execute(
+                    "UPDATE episodes SET status=?,duration_s=600,article_title=?,"
+                    " article_url=? WHERE pageid=?",
+                    (ST_PREPARED, title,
+                     "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
+                     pid))
+        _fake_episode(conn, cfg, 704, "Delayed Link", published=False,
+                      with_file=False, is_new=1)
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,duration_s=600,content_review=?,"
+                " content_flags_json=?,reviewed_at=? WHERE pageid=704",
+                (ST_REVIEW, REVIEW_PENDING, json.dumps([FLAG_NO_ARTICLE]),
+                 iso(utcnow() - timedelta(hours=3))))
+
+        original_association = globals()["refresh_article_association_for_publish"]
+        original_categories = globals()["fetch_article_categories"]
+
+        def fake_association(cfg_arg, session, conn_arg, pageid):
+            if pageid == 704:
+                with conn_arg:
+                    conn_arg.execute(
+                        "UPDATE episodes SET article_title=?,article_url=?"
+                        " WHERE pageid=704",
+                        ("Delayed Link", "https://en.wikipedia.org/wiki/Delayed_Link"))
+            return conn_arg.execute(
+                "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+
+        def fake_categories(cfg_arg, session, article):
+            return (["Category:Human sexuality"]
+                    if article == "A Category Signal" else ["Category:Physics"])
+
+        globals()["refresh_article_association_for_publish"] = fake_association
+        globals()["fetch_article_categories"] = fake_categories
+        try:
+            clean = screen_episode_content(cfg, object(), conn, 701)
+            category_hold = screen_episode_content(cfg, object(), conn, 702)
+            title_hold = screen_episode_content(cfg, object(), conn, 703)
+            repaired = recheck_missing_article_reviews(cfg, object(), conn)
+        finally:
+            globals()["refresh_article_association_for_publish"] = original_association
+            globals()["fetch_article_categories"] = original_categories
+        ensure(clean["content_review"] == REVIEW_AUTO_CLEAN
+               and clean["status"] == ST_PREPARED,
+               "ordinary categories remain eligible")
+        ensure(category_hold["status"] == ST_REVIEW
+               and "Human sexuality" in category_hold["content_flags_json"],
+               "category signals pause instead of auto-classifying")
+        ensure(title_hold["status"] == ST_REVIEW
+               and "Title term: fuck" in title_hold["content_flags_json"],
+               "title signals catch mature items outside a special category")
+        ensure(content_term_matches("The Year of the Sex Olympics", "sex")
+               and not content_term_matches("Sussex", "sex"),
+               "whole-word title terms avoid substring false positives")
+        released = conn.execute(
+            "SELECT status,content_review FROM episodes WHERE pageid=704").fetchone()
+        ensure(repaired["released_new"] == [704]
+               and released["status"] == ST_PREPARED
+               and released["content_review"] == REVIEW_AUTO_CLEAN
+               and 704 in pick_new_uploads(cfg, conn),
+               "linkage-only holds self-release and new uploads become publishable")
+        ready_ids = [row["pageid"] for row in prepared_archive_rows(cfg, conn)]
+        ensure(701 in ready_ids and 702 not in ready_ids and 703 not in ready_ids,
+               "held episodes are absent from the daily selection pool")
 
     def t_transcode_roundtrip():
         cfg = cfg_holder["cfg"]
@@ -3064,6 +3538,8 @@ def cmd_selftest() -> int:
                       published=True, with_file=True, summary="Sum & <b>mary</b>.")
         _fake_episode(conn, cfg, 202, "Ghost Episode", published=True,
                       with_file=False)  # published row w/o file must be excluded
+        _fake_episode(conn, cfg, 203, "Explicit Example", published=True,
+                      with_file=True, images=2, explicit=1)
         with conn:
             conn.execute(
                 "UPDATE episodes SET desc_url=?,license_url=? WHERE pageid=201",
@@ -3093,6 +3569,8 @@ def cmd_selftest() -> int:
                "itunes:duration formatted")
         ensure(inj[0].findtext("{%s}author" % ITUNES_NS) == "Reader",
                "episode retains its credited reader")
+        ensure(inj[0].findtext("{%s}explicit" % ITUNES_NS) == "false",
+               "clean episode carries an item-level clean rating")
         description = inj[0].findtext("description") or ""
         ensure("Original recording: https://commons.wikimedia.org/" in description
                and "License: CC BY-SA 4.0" in description,
@@ -3105,6 +3583,13 @@ def cmd_selftest() -> int:
         chel = charts[0].find("{%s}chapters" % PODCAST_NS)
         ensure(chel is not None and chel.get("type") == "application/json+chapters",
                "podcast:chapters element")
+        explicit_item = [i for i in items if i.findtext("title") == "Explicit Example"]
+        ensure(len(explicit_item) == 1
+               and explicit_item[0].findtext("{%s}explicit" % ITUNES_NS) == "true",
+               "explicit episode carries an item-level explicit rating")
+        ensure(explicit_item[0].find("{%s}image" % ITUNES_NS) is None
+               and explicit_item[0].find("{%s}chapters" % PODCAST_NS) is None,
+               "explicit episode uses neutral show artwork and no image chapters")
         raw = open(feed_path, "rb").read().decode("utf-8")
         ensure("<script>" not in raw, "feed XML escaped by construction")
         render_site(cfg, conn)
@@ -3121,6 +3606,7 @@ def cmd_selftest() -> int:
                "maintainer credit rendered and escaped")
         ensure("Recording on Commons" in idx and "CC BY-SA 4.0" in idx,
                "site retains Commons source and license links")
+        ensure("EXPLICIT" in idx, "site labels explicit episodes")
         arch = open(os.path.join(cfg.web_dir, "archive.html"), encoding="utf-8").read()
         ensure("Curated &amp; maintained by Test Person." in arch,
                "maintainer credit rendered in archive footer")
@@ -3135,7 +3621,10 @@ def cmd_selftest() -> int:
         ensure(by_id[301]["cls"] == "GA" and by_id[301]["ni"] == 3
                and by_id[301]["img"].startswith("chapters/img/301-"),
                "episodes.json carries rating and imagery")
-        for key in ("id", "t", "rd", "cls", "dur", "rec", "pub", "mp3", "sum"):
+        ensure(by_id[203]["explicit"] == 1 and by_id[203]["ni"] == 0,
+               "episodes.json exposes the rating while suppressing imagery")
+        for key in ("id", "t", "rd", "cls", "dur", "rec", "pub", "mp3",
+                    "explicit", "sum"):
             ensure(key in by_id[201], "episodes.json key " + key)
 
     def t_rebuild_deterministic():
@@ -3158,6 +3647,7 @@ def cmd_selftest() -> int:
     check("article image extractor", t_extractor)
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
+    check("content review gate", t_content_review_gate)
     check("article association fallback", t_article_resolution)
     check("publication article recheck", t_publish_article_recheck)
     check("30-day published repair queue", t_recent_published_repair_queue)
@@ -3218,6 +3708,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     prep = sub.add_parser("prepare", help="privately transcode archive recordings")
     prep.add_argument("--limit", type=int, default=0,
                       help="maximum recordings this invocation (0 = all)")
+    review = sub.add_parser(
+        "review", help="screen and decide episodes held for mature content")
+    review_sub = review.add_subparsers(dest="review_action", required=True)
+    review_sub.add_parser("scan", help="screen the upcoming archive pool")
+    review_sub.add_parser("pending", help="list episodes awaiting a decision")
+    approve = review_sub.add_parser("approve", help="approve a held episode")
+    approve.add_argument("pageid", type=int, help="Commons page id shown by pending")
+    rating = approve.add_mutually_exclusive_group(required=True)
+    rating.add_argument("--explicit", action="store_true",
+                        help="publish with an explicit rating and neutral artwork")
+    rating.add_argument("--clean", action="store_true",
+                        help="publish without an explicit rating")
+    exclude = review_sub.add_parser("exclude", help="keep an episode unpublished")
+    exclude.add_argument("pageid", type=int)
+    rescan = review_sub.add_parser("rescan", help="discard a decision and screen again")
+    rescan.add_argument("pageid", type=int)
     args = parser.parse_args(argv)
 
     if args.command == "selftest":
@@ -3235,6 +3741,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.limit < 0:
                 raise FatalError("prepare --limit must be zero or positive")
             return cmd_prepare(cfg, args.limit)
+        if args.command == "review":
+            rating_value = (True if getattr(args, "explicit", False) else
+                            False if getattr(args, "clean", False) else None)
+            return cmd_review(cfg, args.review_action,
+                              getattr(args, "pageid", 0), rating_value)
         return {"init": cmd_init, "scan": cmd_scan, "refresh": cmd_refresh,
                 "inventory": cmd_inventory, "run": cmd_run,
                 "rebuild": cmd_rebuild, "status": cmd_status}[args.command](cfg)
