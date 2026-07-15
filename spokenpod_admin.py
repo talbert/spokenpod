@@ -84,7 +84,11 @@ def catalog_summary(path: str) -> Dict[str, Any]:
         latest = conn.execute(
             "SELECT episode_title,published_at FROM episodes WHERE status='published'"
             " ORDER BY published_at DESC,pageid DESC LIMIT 1").fetchone()
-        return {"counts": counts, "latest": dict(latest) if latest else None}
+        audit_findings = int(conn.execute(
+            "SELECT COUNT(*) n FROM episodes WHERE status='published'"
+            " AND content_audit='needs-review'").fetchone()["n"])
+        return {"counts": counts, "latest": dict(latest) if latest else None,
+                "audit_findings": audit_findings}
     finally:
         conn.close()
 
@@ -94,8 +98,23 @@ def content_reviews(path: str) -> List[Dict[str, Any]]:
     try:
         rows = conn.execute(
             "SELECT pageid,episode_title,commons_title,duration_s,article_url,"
-            " desc_url,content_flags_json,reviewed_at FROM episodes"
+            " desc_url,content_flags_json,content_evidence_json,reviewed_at"
+            " FROM episodes"
             " WHERE status='review' ORDER BY reviewed_at,pageid").fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def published_audit_findings(path: str) -> List[Dict[str, Any]]:
+    conn = readonly_db(path)
+    try:
+        rows = conn.execute(
+            "SELECT pageid,episode_title,commons_title,duration_s,article_url,"
+            " desc_url,content_flags_json,content_evidence_json,published_at"
+            " FROM episodes WHERE status='published'"
+            " AND content_audit='needs-review'"
+            " ORDER BY published_at,pageid").fetchall()
         return [dict(row) for row in rows]
     finally:
         conn.close()
@@ -114,6 +133,30 @@ def flags(row: Dict[str, Any]) -> List[str]:
         return [str(item) for item in value]
     except (TypeError, ValueError):
         return ["Review reason unavailable"]
+
+
+def evidence_lines(row: Dict[str, Any]) -> List[str]:
+    try:
+        items = json.loads(row.get("content_evidence_json") or "[]")
+    except (TypeError, ValueError):
+        return []
+    lines = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "Source")
+        term = str(item.get("term") or "signal")
+        severity = str(item.get("severity") or "signal")
+        count = int(item.get("count") or 0)
+        detail = str(item.get("detail") or "")
+        line = "%s: %s [%s" % (source, term, severity)
+        if count:
+            line += ", %dx" % count
+        line += "]"
+        if detail and detail.casefold() not in line.casefold():
+            line += " - " + detail
+        lines.append(line)
+    return lines
 
 
 def parse_ids(value: str) -> Optional[List[str]]:
@@ -181,19 +224,22 @@ class Admin:
                     counts.get("review", 0)))
                 print("Errors:    %-5d  Excluded: %-5d" % (
                     counts.get("error", 0), counts.get("excluded", 0)))
+                if summary["audit_findings"]:
+                    print("Published episodes needing a decision: %d" %
+                          summary["audit_findings"])
                 if summary["latest"]:
                     print("Latest: %s" % summary["latest"]["episode_title"])
             except (OSError, sqlite3.Error, RuntimeError) as exc:
                 print("Podcast status unavailable: %s" % exc)
             rule()
-            print("1. Review held recordings")
+            print("1. Content moderation")
             print("2. Moderate comments")
             print("3. Full podcast status")
             print("4. Maintenance")
             print("0. Exit")
             choice = ask("\nChoose: ")
             if choice == "1":
-                self.review_menu()
+                self.moderation_menu()
             elif choice == "2":
                 self.comments_menu()
             elif choice == "3":
@@ -204,6 +250,39 @@ class Admin:
                 self.maintenance_menu()
             elif choice in ("0", "q", "quit", "exit"):
                 clear()
+                return
+
+    def moderation_menu(self) -> None:
+        while True:
+            self.header("Content moderation")
+            try:
+                held = len(content_reviews(self.paths["catalog"]))
+                published = len(published_audit_findings(
+                    self.paths["catalog"]))
+                print("Held before publication: %-4d  Published findings: %d" %
+                      (held, published))
+            except (OSError, sqlite3.Error) as exc:
+                print("Moderation status unavailable: %s" % exc)
+            rule()
+            print("1. Review held recordings")
+            print("2. Review published findings")
+            print("3. Audit newly added published episodes")
+            print("4. Repeat the full published audit")
+            print("0. Back")
+            choice = ask("\nChoose: ")
+            if choice == "1":
+                self.review_menu()
+            elif choice == "2":
+                self.published_audit_menu()
+            elif choice == "3" and confirm(
+                    "Run the report-only audit now? Public audio will not change."):
+                self.podcast_command("review", "audit-published")
+                pause()
+            elif choice == "4" and confirm(
+                    "Rescan every published episode? Public audio will not change."):
+                self.podcast_command("review", "audit-published", "--force")
+                pause()
+            elif choice in ("0", "b", "back"):
                 return
 
     def review_menu(self) -> None:
@@ -241,6 +320,9 @@ class Admin:
         print("Length: " + duration(row.get("duration_s")))
         for reason in flags(row):
             print("Reason: " + reason)
+        for item in evidence_lines(row):
+            print("Evidence: " + textwrap.shorten(
+                item, width=WIDTH - 10, placeholder="..."))
         if row.get("article_url"):
             print("Article: " + str(row["article_url"]))
         if row.get("desc_url"):
@@ -266,6 +348,64 @@ class Admin:
             pause()
         elif choice == "4":
             self.podcast_command("review", "rescan", pid)
+            pause()
+
+    def published_audit_menu(self) -> None:
+        while True:
+            self.header("Published findings")
+            try:
+                rows = published_audit_findings(self.paths["catalog"])
+            except (OSError, sqlite3.Error) as exc:
+                print("Could not read the published findings: %s" % exc)
+                pause()
+                return
+            if not rows:
+                print("No published episodes need a decision.")
+                pause()
+                return
+            for index, row in enumerate(rows, start=1):
+                title = row.get("episode_title") or row.get("commons_title")
+                reason = "; ".join(flags(row))
+                print("%2d. %-45s %s" % (
+                    index, str(title)[:45], duration(row.get("duration_s"))))
+                print("    " + textwrap.shorten(
+                    reason, width=WIDTH - 4, placeholder="..."))
+            print(" 0. Back")
+            value = ask("\nOpen finding: ")
+            if value in ("0", "b", "back"):
+                return
+            if not value.isdigit() or not (1 <= int(value) <= len(rows)):
+                continue
+            self.published_audit_item(rows[int(value) - 1])
+
+    def published_audit_item(self, row: Dict[str, Any]) -> None:
+        self.header("Published content finding")
+        title = row.get("episode_title") or row.get("commons_title")
+        print(str(title))
+        print("Length: " + duration(row.get("duration_s")))
+        for reason in flags(row):
+            print("Reason: " + reason)
+        for item in evidence_lines(row):
+            print("Evidence: " + textwrap.shorten(
+                item, width=WIDTH - 10, placeholder="..."))
+        if row.get("article_url"):
+            print("Article: " + str(row["article_url"]))
+        if row.get("desc_url"):
+            print("Source:  " + str(row["desc_url"]))
+        rule()
+        print("1. Acknowledge as clean")
+        print("2. Mark the feed item explicit")
+        print("0. Back")
+        choice = ask("\nDecision: ")
+        pid = str(row["pageid"])
+        if choice == "1" and confirm("Acknowledge this episode as clean?"):
+            self.podcast_command(
+                "review", "audit-approve", pid, "--clean")
+            pause()
+        elif choice == "2" and confirm(
+                "Mark this feed item explicit? Its public MP3 will not change."):
+            self.podcast_command(
+                "review", "audit-approve", pid, "--explicit")
             pause()
 
     def comments_menu(self) -> None:
@@ -392,21 +532,33 @@ def selftest() -> int:
         db.executescript(
             "CREATE TABLE episodes(pageid INTEGER,episode_title TEXT,"
             "commons_title TEXT,duration_s REAL,article_url TEXT,desc_url TEXT,"
-            "content_flags_json TEXT,reviewed_at TEXT,status TEXT,published_at TEXT);"
+            "content_flags_json TEXT,content_evidence_json TEXT,reviewed_at TEXT,"
+            "status TEXT,published_at TEXT,content_audit TEXT);"
             "INSERT INTO episodes VALUES(1,'Held','File:Held.ogg',90,NULL,NULL,"
-            "'[\"Title term: sex\"]','2026-01-01','review',NULL);"
+            "'[\"Title term: sex\"]',NULL,'2026-01-01','review',NULL,'');"
             "INSERT INTO episodes VALUES(2,'Live','File:Live.ogg',60,NULL,NULL,"
-            "NULL,NULL,'published','2026-01-02');")
+            "'[\"Recorded article text: sex (1x)\"]',NULL,NULL,'published',"
+            "'2026-01-02','needs-review');")
+        db.execute(
+            "UPDATE episodes SET content_evidence_json=? WHERE pageid=2",
+            (json.dumps([{"source": "Recorded article text", "term": "sex",
+                          "severity": "hard", "count": 1,
+                          "detail": ""}]),))
         db.commit()
         db.close()
         paths = config_paths(config)
         summary = catalog_summary(paths["catalog"])
         reviews = content_reviews(paths["catalog"])
+        published = published_audit_findings(paths["catalog"])
         check("configuration paths", paths["web"] == web)
         check("catalog summary", summary["counts"] == {
-            "published": 1, "review": 1})
+            "published": 1, "review": 1} and summary["audit_findings"] == 1)
         check("review queue", len(reviews) == 1 and reviews[0]["pageid"] == 1)
+        check("published findings", len(published) == 1
+              and published[0]["pageid"] == 2)
         check("review reasons", flags(reviews[0]) == ["Title term: sex"])
+        check("evidence display", evidence_lines(published[0]) == [
+            "Recorded article text: sex [hard, 1x]"])
         check("duration formatting", duration(3671) == "1:01:11")
         check("comment id parsing", parse_ids("3, 2 3") == ["3", "2"])
         check("invalid ids", parse_ids("1 nope") is None)

@@ -93,15 +93,21 @@ checks UTC explicitly. It refreshes every two hours and releases one batch:
 
 ## Content review
 
-Before an MP3 becomes public, SpokenPod checks the current article's visible
-Wikipedia categories and its title against conservative mature-content warning
-terms. Categories are useful screening signals, not authoritative labels: a
-match pauses the recording for a human decision and never automatically calls
-it explicit. Missing article links are held too, but linkage-only holds are
-automatically retried (five every two hours by default). If a link appears, the
-full screen runs again and a clean new upload can publish promptly. The archive
-selector fills the daily duration target from later clean recordings, so a hold
-does not block the batch.
+Before an MP3 becomes public, SpokenPod checks the episode/article title, the
+current article's visible categories and introduction, the recorded article
+revision's rendered text, and the Commons file's description and categories.
+It also checks one cached level of parent categories. This is deterministic
+local term matching: it does not transcribe/download audio for moderation, call
+an AI classifier, or repeatedly fetch unchanged category trees.
+
+Categories and words are useful screening signals, not authoritative labels.
+A direct category, title, or hard-text match pauses the recording; softer terms
+need two distinct matches or three occurrences. A match never automatically
+calls an episode explicit. Missing article links are held too, but linkage-only
+holds are automatically retried (five every two hours by default). If a link
+appears, the full screen runs again and a clean new upload can publish promptly.
+The archive selector fills the daily duration target from later clean recordings,
+so a hold does not block the batch.
 
 ```
 python3 /opt/spokenpod/spokenpod.py \
@@ -112,19 +118,26 @@ python3 /opt/spokenpod/spokenpod.py \
   -c /etc/spokenpod/config.ini review approve PAGEID --clean
 python3 /opt/spokenpod/spokenpod.py \
   -c /etc/spokenpod/config.ini review exclude PAGEID
+python3 /opt/spokenpod/spokenpod.py \
+  -c /etc/spokenpod/config.ini review audit-published
 ```
 
 An explicit approval adds an item-level podcast rating and uses the neutral show
 cover: article artwork and image chapters are not generated or embedded. An
 exclusion remains private and reversible with `review rescan PAGEID`.
+The published audit is report-only: it records evidence but never unpublishes,
+rerates, redates, renames, or rewrites an episode. Published findings can be
+acknowledged as clean or marked explicit from the admin console. An explicit
+decision rebuilds feed/site metadata while leaving the already-public MP3 alone.
 
 ## Admin console
 
-From an SSH session, run `~/spokenpod-admin` for a numbered menu covering
-content review, comment moderation, podcast status, and guarded maintenance
-actions. Comment moderation asks for the sudo password once because Apache owns
-that database; the rest runs as the normal `talbert` account. The console is
-terminal-only and does not add an internet-facing administration service.
+From an SSH session, run `~/spokenpod-admin` for a numbered menu covering held
+recordings, published-audit findings and their evidence, comment moderation,
+podcast status, and guarded maintenance actions. Comment moderation asks for the
+sudo password once because Apache owns that database; the rest runs as the
+normal `talbert` account. The console is terminal-only and does not add an
+internet-facing administration service.
 
 ## How images and chapters work (and their honest limits)
 
@@ -266,7 +279,8 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * `status` shows inventory/preparation progress, today's duration, the next
   five drip picks, and exhausted-retry errors.
 * `review scan` screens the upcoming selection pool; `review pending` lists
-  held recordings and the exact title/category signals that triggered them.
+  held recordings and the exact evidence that triggered them. `review
+  audit-published` performs the report-only retrospective audit.
 * `refresh` scans Commons, immediately publishes new uploads, runs the bounded
   30-day late-link repair queue, and re-renders outputs without advancing the
   archive drip.
@@ -280,7 +294,7 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * Idempotent target: repeated `run` calls count duration already published in
   the current UTC day; the earliest backlog item is always included to prevent
   duration matching from starving awkward recordings.
-* Feed/site are pure functions of the database; `selftest` (17 checks)
+* Feed/site are pure functions of the database; `selftest` (18 checks)
   verifies this plus injection-safety, drip math, transcode, image ops,
   extractor behavior, and chapters. Run it after any edit.
 
