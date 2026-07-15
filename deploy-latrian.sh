@@ -30,7 +30,7 @@ say()  { printf '\n== %s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
-for f in spokenpod.py social_api.py cron-dispatch.sh prepare-backlog.sh config.example.ini apache-podcast.conf index.html; do
+for f in spokenpod.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh config.example.ini apache-podcast.conf index.html; do
     [ -f "$HERE/$f" ] || { echo "missing $f next to this script"; exit 1; }
 done
 id "$PIPELINE_USER" >/dev/null 2>&1 || { echo "user $PIPELINE_USER not found; run via sudo from your normal account"; exit 1; }
@@ -44,12 +44,13 @@ echo "ok: python3-requests ffmpeg python3-mutagen mod_wsgi"
 
 say "2/8 code -> /opt/spokenpod (git-tracked)"
 install -d /opt/spokenpod /etc/spokenpod
-install -m 0755 "$HERE/spokenpod.py" "$HERE/social_api.py" \
+install -m 0755 "$HERE/spokenpod.py" "$HERE/spokenpod_admin.py" "$HERE/social_api.py" \
     "$HERE/cron-dispatch.sh" "$HERE/prepare-backlog.sh" /opt/spokenpod/
+ln -sfn /opt/spokenpod/spokenpod_admin.py /usr/local/bin/spokenpod-admin
 if command -v git >/dev/null 2>&1; then
     ( cd /opt/spokenpod
       [ -d .git ] || git init -q
-      git add spokenpod.py social_api.py cron-dispatch.sh prepare-backlog.sh
+      git add spokenpod.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh
       git -c user.name=deploy -c user.email=deploy@latrian \
           diff --cached --quiet 2>/dev/null || \
       git -c user.name=deploy -c user.email=deploy@latrian \
@@ -116,6 +117,8 @@ echo "ok: landing page installed at $DOCROOT/index.html"
 
 say "7/8 selftests + social db"
 sudo -u "$PIPELINE_USER" python3 /opt/spokenpod/spokenpod.py selftest \
+    | tail -n 1
+sudo -u "$PIPELINE_USER" python3 /opt/spokenpod/spokenpod_admin.py --selftest \
     | tail -n 1
 if grep -q '^salt = CHANGE_ME' /etc/spokenpod/config.ini; then
     warn "skipping social db init until salt is set"

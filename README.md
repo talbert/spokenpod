@@ -118,6 +118,14 @@ An explicit approval adds an item-level podcast rating and uses the neutral show
 cover: article artwork and image chapters are not generated or embedded. An
 exclusion remains private and reversible with `review rescan PAGEID`.
 
+## Admin console
+
+From an SSH session, run `~/spokenpod-admin` for a numbered menu covering
+content review, comment moderation, podcast status, and guarded maintenance
+actions. Comment moderation asks for the sudo password once because Apache owns
+that database; the rest runs as the normal `talbert` account. The console is
+terminal-only and does not add an internet-facing administration service.
+
 ## How images and chapters work (and their honest limits)
 
 For each episode the pipeline takes the **earliest** upload timestamp of the
