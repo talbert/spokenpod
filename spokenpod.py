@@ -25,8 +25,8 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
     publish   mark published; feed/site/chapters are pure functions of the DB
     repair    for 30 days, retry bounded missing article links without touching
               published MP3 bytes, GUIDs, dates, or enclosure URLs
-    render    chapters/*.json + feed.xml + index.html + archive.html (search)
-              + episodes.json (atomic writes)
+    render    chapters/*.json + feed.xml + paginated listings + permanent
+              episode pages + archive search/episodes.json (atomic writes)
 
 Companion: social_api.py (WSGI, mod_wsgi) serves votes + comments; the site
 degrades gracefully when it is absent.
@@ -39,8 +39,8 @@ Design contracts (HDZ):
   * Archive publishing is idempotent: runs count seconds already published
     today (UTC) and fill only the remaining target. `refresh` skips the archive
     selection entirely while still publishing every new upload.
-  * feed.xml, chapters JSON, episodes.json, and the HTML pages derive only
-    from database state; a rebuild yields byte-identical output.
+  * feed.xml, chapters JSON, episodes.json, listings, and permanent episode
+    pages derive only from database state; a rebuild yields byte-identical output.
   * `assert` is never load-bearing (stripped under -O); require()/ensure()
     always execute.
   * Image enrichment is best-effort: its failure never blocks an episode.
@@ -105,7 +105,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -327,6 +327,12 @@ def best_class(assessments: Optional[Dict[str, Any]]) -> str:
 
 def atomic_write_bytes(path: str, data: bytes) -> None:
     """Crash-safe replace: readers never observe a partial file."""
+    try:
+        with open(path, "rb") as existing:
+            if existing.read() == data:
+                return
+    except FileNotFoundError:
+        pass
     directory = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(prefix=".spokenpod-", dir=directory)
     try:
@@ -474,6 +480,10 @@ class Config:
                 "content", "soft_text_terms",
                 "\n".join(DEFAULT_CONTENT_SOFT_TEXT_TERMS)).splitlines()
             if line.strip() and not line.lstrip().startswith("#")]
+
+        # [site] -- static listing pagination and permanent episode pages
+        self.episodes_per_page = getint(
+            "site", "episodes_per_page", 25, 5, 100)
 
         # [images] -- article imagery from the recorded revision
         self.img_enabled = getbool("images", "enabled", True)
@@ -2600,7 +2610,7 @@ def render_feed(cfg: Config, conn: sqlite3.Connection) -> str:
         _sub(item, "guid", "spokenpod-commons-%d" % r["pageid"],
              attrib={"isPermaLink": "false"})
         _sub(item, "pubDate", rfc2822(parse_iso(r["published_at"])))
-        _sub(item, "link", r["article_url"] or r["desc_url"] or cfg.site_url)
+        _sub(item, "link", episode_url(cfg, r["pageid"]))
         _sub(item, "description", episode_description(cfg, r))
         enclosure_url = cfg.base_url + "/audio/" + quote(r["mp3_file"])
         if cfg.enclosure_prefix:  # e.g. OP3 download analytics
@@ -2647,6 +2657,8 @@ SITE_CSS = """
 --serif:"Linux Libertine O","Linux Libertine",Georgia,"Times New Roman",serif;
 --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
 *{box-sizing:border-box}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;
+overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.65 var(--serif)}
 main{max-width:44rem;margin:0 auto;padding:1.5rem 1.25rem 4rem}
 a{color:var(--accent)}a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -2654,6 +2666,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 outline:2px solid var(--accent);outline-offset:2px}
 header.masthead{border-bottom:4px double var(--rule);padding:1.5rem 0 1rem;margin-bottom:.5rem}
 h1{font-size:2rem;line-height:1.15;margin:0 0 .35rem;font-weight:700}
+.masthead h1 a{color:inherit;text-decoration:none}
 .tagline{margin:0;color:var(--muted);font-style:italic}
 .feedbox{background:var(--wash);border:1px solid var(--rule);padding:.7rem .9rem;
 margin:1.25rem 0 0;font-family:var(--mono);font-size:.8rem;word-break:break-all}
@@ -2716,8 +2729,20 @@ font-size:.75rem;color:var(--muted);white-space:nowrap}
 ul.arch .sc{min-width:2.5em}
 ul.arch a.tt{flex:1;min-width:12rem;text-decoration:none;color:var(--ink)}
 ul.arch a.tt:hover{color:var(--accent)}
+.pager{display:flex;align-items:center;justify-content:center;gap:.35rem;
+flex-wrap:wrap;margin:1.2rem 0;font-family:var(--mono);font-size:.8rem}
+.pager a,.pager .current,.pager .gap{display:inline-flex;align-items:center;justify-content:center;
+min-width:2rem;min-height:2rem;border:1px solid var(--rule);padding:.15rem .55rem;
+text-decoration:none}.pager a:hover{border-color:var(--accent)}
+.pager .current{border-color:var(--accent);color:var(--accent);font-weight:600}
+.pager .gap{border-color:transparent;min-width:1rem;padding:.15rem}
+.episode-back{font-family:var(--mono);font-size:.8rem;margin:1.2rem 0}
+.episode-nav{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin:1.5rem 0}
+.episode-nav a{border-top:1px solid var(--rule);padding-top:.7rem;text-decoration:none}
+.episode-nav .older{text-align:right}.episode-detail{border-bottom:0}
 @media (max-width:520px){.slides,.thumb{float:none;width:100%}
-.slides img,.thumb{width:100%}}
+.slides img,.thumb{width:100%}.episode-nav{grid-template-columns:1fr}
+.episode-nav .older{text-align:left}}
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 """
 
@@ -2863,7 +2888,7 @@ function apply(){
    s.className=cls;s.textContent=txt;li.appendChild(s);}
   span("d",e.pub);
   var a=document.createElement("a");a.className="tt";a.textContent=e.t;
-  a.href=e.article||e.mp3;a.rel="noopener";li.appendChild(a);
+  a.href=e.url||e.article||e.mp3;a.rel="noopener";li.appendChild(a);
   if(e.cls)span("badge",e.cls);
   if(e.rd)span("rd",e.rd);
   span("t",hmsf(e.dur));
@@ -2890,31 +2915,58 @@ fetch("episodes.json").then(function(r){return r.json();}).then(function(d){
 """
 
 
-def _page(cfg: Config, title: str, body: str, script: str = "") -> bytes:
+def episode_url(cfg: Config, pageid: int) -> str:
+    return "%s/episodes/%d/" % (cfg.base_url, pageid)
+
+
+def listing_url(cfg: Config, page_number: int) -> str:
+    return (cfg.site_url if page_number == 1 else
+            "%s/page/%d/" % (cfg.base_url, page_number))
+
+
+def _page(cfg: Config, title: str, body: str, script: str = "",
+          canonical_url: str = "", description: str = "",
+          image_url: str = "") -> bytes:
     e = html.escape
     social = "1" if cfg.social_enabled else "0"
     js = ("<script>%s</script>" % script) if script else ""
+    canonical = ("<link rel=\"canonical\" href=\"%s\">" %
+                 e(canonical_url)) if canonical_url else ""
+    sharing = ""
+    if canonical_url:
+        sharing = ("<meta property=\"og:type\" content=\"website\">"
+                   "<meta property=\"og:title\" content=\"%s\">"
+                   "<meta property=\"og:url\" content=\"%s\">"
+                   % (e(title), e(canonical_url)))
+        if description:
+            sharing += ("<meta name=\"description\" content=\"%s\">"
+                        "<meta property=\"og:description\" content=\"%s\">"
+                        % (e(description), e(description)))
+        if image_url:
+            sharing += "<meta property=\"og:image\" content=\"%s\">" % e(image_url)
+    api_url = cfg.base_url + "/" + cfg.social_api_base
     doc = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-           "<title>%s</title>"
+           "<title>%s</title>%s%s"
            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"%s\" href=\"%s\">"
            "<style>%s</style></head>"
            "<body data-api=\"%s\" data-social=\"%s\"><main>%s</main>%s</body></html>"
-           % (e(title), e(cfg.title), e(cfg.feed_url), SITE_CSS,
-              e(cfg.social_api_base), social, body, js))
+           % (e(title), canonical, sharing, e(cfg.title), e(cfg.feed_url), SITE_CSS,
+              e(api_url), social, body, js))
     return doc.encode("utf-8")
 
 
 def _masthead(cfg: Config, total: int) -> str:
     e = html.escape
     sub = ("<p class=\"tagline\">%s</p>" % e(cfg.subtitle)) if cfg.subtitle else ""
-    return ("<header class=\"masthead\"><h1>%s</h1>%s"
+    return ("<header class=\"masthead\"><h1><a href=\"%s\">%s</a></h1>%s"
             "<p>%s</p>"
             "<div class=\"feedbox\"><b>Subscribe: paste this feed into any podcast app</b>"
             "%s</div>"
-            "<p class=\"srclinks\"><a href=\"archive.html\">Archive &amp; search "
-            "(%d episodes)</a> <a href=\"feed.xml\">RSS</a></p></header>"
-            % (e(cfg.title), sub, e(cfg.description), e(cfg.feed_url), total))
+            "<p class=\"srclinks\"><a href=\"%s/archive.html\">Archive &amp; search "
+            "(%d episodes)</a> <a href=\"%s/feed.xml\">RSS</a></p></header>"
+            % (e(cfg.site_url), e(cfg.title), sub, e(cfg.description),
+               e(cfg.feed_url), e(cfg.base_url), total, e(cfg.base_url)))
 
 
 def _entry_media(cfg: Config, r: sqlite3.Row, e) -> Tuple[str, str]:
@@ -2923,81 +2975,25 @@ def _entry_media(cfg: Config, r: sqlite3.Row, e) -> Tuple[str, str]:
         return "", ""
     chapters = build_chapter_list(cfg, r)
     if chapters:
-        client = [{"t": round(c["start"], 1), "s": e(c["img"]),
+        client = [{"t": round(c["start"], 1),
+                   "s": e(cfg.base_url + "/" + c["img"]),
                    "c": c["title"], "p": c["page"]} for c in chapters]
         attr = " data-chapters=\"%s\"" % e(json.dumps(client, ensure_ascii=False))
         first = chapters[0]
         media = ("<figure class=\"slides\"><a href=\"%s\" rel=\"noopener\">"
                  "<img src=\"%s\" alt=\"\" loading=\"lazy\"></a>"
                  "<figcaption>%s</figcaption></figure>"
-                 % (e(first["page"]), e(first["img"]), e(first["title"])))
+                 % (e(first["page"]),
+                    e(cfg.base_url + "/" + first["img"]), e(first["title"])))
         return attr, media
     if r["has_art"]:
-        return "", ("<img class=\"thumb\" src=\"art/episodes/%d.jpg\" alt=\"\""
-                    " loading=\"lazy\">" % r["pageid"])
+        return "", ("<img class=\"thumb\" src=\"%s/art/episodes/%d.jpg\" alt=\"\""
+                    " loading=\"lazy\">" % (e(cfg.base_url), r["pageid"]))
     return "", ""
 
 
-def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
+def _site_footer(cfg: Config) -> str:
     e = html.escape
-    all_rows = published_rows(cfg, conn)
-    latest = all_rows[:50]
-
-    entries = []
-    for r in latest:
-        title = r["episode_title"] or fallback_title(r["commons_title"])
-        audio_href = "audio/" + quote(r["mp3_file"])
-        headlink = r["article_url"] or r["desc_url"] or audio_href
-        chapters_attr, media = _entry_media(cfg, r, e)
-        badges = []
-        if r["explicit"]:
-            badges.append("<span class=\"badge\">EXPLICIT</span>")
-        if r["article_class"]:
-            badges.append("<span class=\"badge\">%s</span>" %
-                          e(r["article_class"]))
-        badge = "".join(badges)
-        meta = "%sread by <b>%s</b> · recorded %s · %s · %.1f MB" % (
-            badge, e(r["artist"] or "a volunteer"), e(recorded_when(r)),
-            hms(float(r["duration_s"] or 0)), (r["mp3_bytes"] or 0) / 1048576.0)
-        summary = ("<p>%s</p>" % e(truncate(r["summary"], 420))) if r["summary"] else ""
-        links = ["<a href=\"%s\">MP3</a>" % e(audio_href)]
-        if r["rev_url"]:
-            links.append("<a href=\"%s\">Article as recorded</a>" % e(r["rev_url"]))
-        if r["article_url"]:
-            links.append("<a href=\"%s\">Article today</a>" % e(r["article_url"]))
-        if r["desc_url"]:
-            links.append("<a href=\"%s\">Recording on Commons</a>" % e(r["desc_url"]))
-        if r["license_url"]:
-            links.append("<a href=\"%s\">%s</a>"
-                         % (e(r["license_url"]), e(r["license_name"] or "License")))
-        elif r["license_name"]:
-            links.append(e(r["license_name"]))
-        social = ""
-        if cfg.social_enabled:
-            social = (
-                "<p><span class=\"vote\" data-pid=\"%d\">"
-                "<button type=\"button\" class=\"v-up\" aria-label=\"Like\">&#9650;</button>"
-                "<span class=\"v-n\">·</span>"
-                "<button type=\"button\" class=\"v-dn\" aria-label=\"Dislike\">&#9660;</button>"
-                "</span></p>"
-                "<details class=\"cmts\" data-pid=\"%d\"><summary>Comments "
-                "<span class=\"c-n\"></span></summary><div class=\"c-list\"></div>"
-                "<form class=\"c-form\">"
-                "<input type=\"text\" name=\"name\" maxlength=\"40\" placeholder=\"Name\" required>"
-                "<textarea name=\"body\" maxlength=\"2000\" required "
-                "placeholder=\"Comment (no links)\"></textarea>"
-                "<input class=\"hp\" type=\"text\" name=\"website\" tabindex=\"-1\""
-                " autocomplete=\"off\">"
-                "<button>Post</button> <span class=\"c-msg\"></span>"
-                "</form></details>" % (r["pageid"], r["pageid"]))
-        entries.append(
-            "<article class=\"ep\" id=\"ep-%d\"%s><h2><a href=\"%s\">%s</a></h2>"
-            "<p class=\"entryline\">%s</p>%s"
-            "<audio controls preload=\"none\" src=\"%s\"></audio>"
-            "%s<p class=\"srclinks\">%s</p>%s</article>"
-            % (r["pageid"], chapters_attr, e(headlink), e(title), meta, media,
-               e(audio_href), summary, " ".join(links), social))
-
     disclaimer = ("<p>An independent community project, not affiliated with or "
                   "endorsed by the Wikimedia Foundation. Recordings are the work "
                   "of their credited readers, redistributed under their original "
@@ -3005,12 +3001,187 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
         if cfg.disclaimer else ""
     maintainer = ("<p>%s</p>" % e(cfg.maintainer_credit)) \
         if cfg.maintainer_credit else ""
-    footer = ("<footer>%s%s<p>Generated by spokenpod/%s.</p></footer>"
-              % (disclaimer, maintainer, VERSION))
+    return ("<footer>%s%s<p>Generated by spokenpod/%s.</p></footer>"
+            % (disclaimer, maintainer, VERSION))
 
-    index_body = _masthead(cfg, len(all_rows)) + "".join(entries) + footer
-    atomic_write_bytes(os.path.join(cfg.web_dir, "index.html"),
-                       _page(cfg, cfg.title, index_body, JS_INDEX))
+
+def _social_widgets(cfg: Config, pageid: int) -> str:
+    if not cfg.social_enabled:
+        return ""
+    return (
+        "<p><span class=\"vote\" data-pid=\"%d\">"
+        "<button type=\"button\" class=\"v-up\" aria-label=\"Like\">&#9650;</button>"
+        "<span class=\"v-n\">·</span>"
+        "<button type=\"button\" class=\"v-dn\" aria-label=\"Dislike\">&#9660;</button>"
+        "</span></p>"
+        "<details class=\"cmts\" data-pid=\"%d\"><summary>Comments "
+        "<span class=\"c-n\"></span></summary><div class=\"c-list\"></div>"
+        "<form class=\"c-form\">"
+        "<input type=\"text\" name=\"name\" maxlength=\"40\" placeholder=\"Name\" required>"
+        "<textarea name=\"body\" maxlength=\"2000\" required "
+        "placeholder=\"Comment (no links)\"></textarea>"
+        "<input class=\"hp\" type=\"text\" name=\"website\" tabindex=\"-1\""
+        " autocomplete=\"off\">"
+        "<button>Post</button> <span class=\"c-msg\"></span>"
+        "</form></details>" % (pageid, pageid))
+
+
+def _episode_entry(cfg: Config, r: sqlite3.Row, detail: bool = False) -> str:
+    e = html.escape
+    title = r["episode_title"] or fallback_title(r["commons_title"])
+    permalink = episode_url(cfg, r["pageid"])
+    audio_href = cfg.base_url + "/audio/" + quote(r["mp3_file"])
+    chapters_attr, media = _entry_media(cfg, r, e)
+    badges = []
+    if r["explicit"]:
+        badges.append("<span class=\"badge\">EXPLICIT</span>")
+    if r["article_class"]:
+        badges.append("<span class=\"badge\">%s</span>" % e(r["article_class"]))
+    meta = "%sread by <b>%s</b> · recorded %s · %s · %.1f MB" % (
+        "".join(badges), e(r["artist"] or "a volunteer"), e(recorded_when(r)),
+        hms(float(r["duration_s"] or 0)), (r["mp3_bytes"] or 0) / 1048576.0)
+    summary_text = r["summary"] or ""
+    if not detail:
+        summary_text = truncate(summary_text, 420)
+    summary = ("<p>%s</p>" % e(summary_text)) if summary_text else ""
+    links = []
+    if not detail:
+        links.append("<a href=\"%s\">Permalink</a>" % e(permalink))
+    links.append("<a href=\"%s\">MP3</a>" % e(audio_href))
+    if r["rev_url"]:
+        links.append("<a href=\"%s\">Article as recorded</a>" % e(r["rev_url"]))
+    if r["article_url"]:
+        links.append("<a href=\"%s\">Article today</a>" % e(r["article_url"]))
+    if r["desc_url"]:
+        links.append("<a href=\"%s\">Recording on Commons</a>" % e(r["desc_url"]))
+    if r["license_url"]:
+        links.append("<a href=\"%s\">%s</a>" %
+                     (e(r["license_url"]), e(r["license_name"] or "License")))
+    elif r["license_name"]:
+        links.append(e(r["license_name"]))
+    classes = "ep episode-detail" if detail else "ep"
+    return (
+        "<article class=\"%s\" id=\"episode-%d\"%s>"
+        "<h2><a href=\"%s\">%s</a></h2><p class=\"entryline\">%s</p>%s"
+        "<audio controls preload=\"none\" src=\"%s\"></audio>"
+        "%s<p class=\"srclinks\">%s</p>%s</article>"
+        % (classes, r["pageid"], chapters_attr, e(permalink), e(title), meta,
+           media, e(audio_href), summary, " ".join(links),
+           _social_widgets(cfg, r["pageid"])))
+
+
+def _pager(cfg: Config, current: int, total: int) -> str:
+    if total <= 1:
+        return ""
+    numbers = sorted({1, total} | {
+        n for n in range(current - 2, current + 3) if 1 <= n <= total})
+    parts = []
+    if current > 1:
+        parts.append("<a href=\"%s\" rel=\"prev\">Newer</a>" %
+                     html.escape(listing_url(cfg, current - 1)))
+    previous = 0
+    for number in numbers:
+        if previous and number > previous + 1:
+            parts.append("<span class=\"gap\" aria-hidden=\"true\">...</span>")
+        if number == current:
+            parts.append("<span class=\"current\" aria-current=\"page\">%d</span>" %
+                         number)
+        else:
+            parts.append("<a href=\"%s\">%d</a>" %
+                         (html.escape(listing_url(cfg, number)), number))
+        previous = number
+    if current < total:
+        parts.append("<a href=\"%s\" rel=\"next\">Older</a>" %
+                     html.escape(listing_url(cfg, current + 1)))
+    return ("<nav class=\"pager\" aria-label=\"Episode pages\">%s"
+            "<span class=\"sr-only\">Page %d of %d</span></nav>" %
+            ("".join(parts), current, total))
+
+
+def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
+    e = html.escape
+    all_rows = published_rows(cfg, conn)
+    footer = _site_footer(cfg)
+    page_size = cfg.episodes_per_page
+    total_pages = max(1, (len(all_rows) + page_size - 1) // page_size)
+    page_root = os.path.join(cfg.web_dir, "page")
+    os.makedirs(page_root, exist_ok=True)
+    cover_url = cfg.base_url + "/" + quote(cfg.artwork_file)
+
+    for page_number in range(1, total_pages + 1):
+        start = (page_number - 1) * page_size
+        rows = all_rows[start:start + page_size]
+        pager = _pager(cfg, page_number, total_pages)
+        body = (_masthead(cfg, len(all_rows)) + pager
+                + "".join(_episode_entry(cfg, row) for row in rows)
+                + pager + footer)
+        page_title = (cfg.title if page_number == 1 else
+                      "%s - page %d" % (cfg.title, page_number))
+        if page_number == 1:
+            path = os.path.join(cfg.web_dir, "index.html")
+        else:
+            directory = os.path.join(page_root, str(page_number))
+            os.makedirs(directory, exist_ok=True)
+            path = os.path.join(directory, "index.html")
+        atomic_write_bytes(
+            path, _page(cfg, page_title, body, JS_INDEX,
+                        canonical_url=listing_url(cfg, page_number),
+                        description=cfg.description, image_url=cover_url))
+
+    # Page directories are generated output; remove only obsolete numeric
+    # directories after a page-size reduction or a deliberate unpublication.
+    for name in os.listdir(page_root):
+        path = os.path.join(page_root, name)
+        if (name.isdigit() and os.path.isdir(path)
+                and int(name) > total_pages):
+            shutil.rmtree(path)
+
+    episodes_root = os.path.join(cfg.web_dir, "episodes")
+    os.makedirs(episodes_root, exist_ok=True)
+    published_ids = {str(row["pageid"]) for row in all_rows}
+    for index, row in enumerate(all_rows):
+        pageid = row["pageid"]
+        title = row["episode_title"] or fallback_title(row["commons_title"])
+        permalink = episode_url(cfg, pageid)
+        directory = os.path.join(episodes_root, str(pageid))
+        os.makedirs(directory, exist_ok=True)
+        nav_parts = []
+        if index > 0:
+            newer = all_rows[index - 1]
+            newer_title = newer["episode_title"] or fallback_title(newer["commons_title"])
+            nav_parts.append(
+                "<a class=\"newer\" href=\"%s\">&larr; Newer: %s</a>" %
+                (e(episode_url(cfg, newer["pageid"])), e(newer_title)))
+        else:
+            nav_parts.append("<span></span>")
+        if index + 1 < len(all_rows):
+            older = all_rows[index + 1]
+            older_title = older["episode_title"] or fallback_title(older["commons_title"])
+            nav_parts.append(
+                "<a class=\"older\" href=\"%s\">Older: %s &rarr;</a>" %
+                (e(episode_url(cfg, older["pageid"])), e(older_title)))
+        episode_nav = ("<nav class=\"episode-nav\" aria-label=\"Adjacent episodes\">"
+                       + "".join(nav_parts) + "</nav>")
+        back = ("<p class=\"episode-back\"><a href=\"%s\">All episodes</a> "
+                "&middot; <a href=\"%s/archive.html\">Archive &amp; search</a></p>"
+                % (e(cfg.site_url), e(cfg.base_url)))
+        body = (_masthead(cfg, len(all_rows)) + back
+                + _episode_entry(cfg, row, detail=True) + episode_nav + footer)
+        art_path = os.path.join(cfg.ep_art_dir, "%d.jpg" % pageid)
+        image_url = ("%s/art/episodes/%d.jpg" % (cfg.base_url, pageid)
+                     if not row["explicit"] and row["has_art"]
+                     and os.path.isfile(art_path) else cover_url)
+        description = truncate(row["summary"] or cfg.description, 220)
+        atomic_write_bytes(
+            os.path.join(directory, "index.html"),
+            _page(cfg, "%s - %s" % (title, cfg.title), body, JS_INDEX,
+                  canonical_url=permalink, description=description,
+                  image_url=image_url))
+    for name in os.listdir(episodes_root):
+        path = os.path.join(episodes_root, name)
+        if (name.isdigit() and os.path.isdir(path)
+                and name not in published_ids):
+            shutil.rmtree(path)
 
     controls = (
         "<div class=\"controls\">"
@@ -3049,7 +3220,10 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
                  + "<ul class=\"arch\" id=\"results\"></ul>" + footer)
     atomic_write_bytes(os.path.join(cfg.web_dir, "archive.html"),
                        _page(cfg, cfg.title + " — archive & search",
-                             arch_body, JS_ARCHIVE))
+                             arch_body, JS_ARCHIVE,
+                             canonical_url=cfg.base_url + "/archive.html",
+                             description="Search and filter every published episode.",
+                             image_url=cover_url))
 
     episodes = []
     for r in all_rows:
@@ -3066,6 +3240,7 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
             "rec": (r["first_upload_ts"] or r["upload_ts"] or "")[:10],
             "pub": (r["published_at"] or "")[:10],
             "mp3": "audio/" + quote(r["mp3_file"]),
+            "url": "episodes/%d/" % r["pageid"],
             "explicit": int(bool(r["explicit"])),
             "art": int(bool(r["has_art"])) if not r["explicit"] else 0,
             "img": imgs[0]["img"] if imgs and not r["explicit"] else "",
@@ -3076,8 +3251,8 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
     atomic_write_bytes(os.path.join(cfg.web_dir, "episodes.json"),
                        json.dumps(episodes, ensure_ascii=False,
                                   separators=(",", ":")).encode("utf-8"))
-    log.info("wrote index.html (%d shown), archive.html + episodes.json (%d total)",
-             len(latest), len(all_rows))
+    log.info("wrote %d listing page(s), %d episode page(s), archive + episodes.json",
+             total_pages, len(all_rows))
 
 
 # --------------------------------------------------------------------------
@@ -4208,11 +4383,17 @@ def cmd_selftest() -> int:
                       with_file=False)  # published row w/o file must be excluded
         _fake_episode(conn, cfg, 203, "Explicit Example", published=True,
                       with_file=True, images=2, explicit=1)
+        for pid in range(800, 826):
+            _fake_episode(conn, cfg, pid, "Older Episode %d" % pid,
+                          published=True, with_file=True)
         with conn:
             conn.execute(
                 "UPDATE episodes SET desc_url=?,license_url=? WHERE pageid=201",
                 ("https://commons.wikimedia.org/wiki/File:Test.ogg",
                  "https://creativecommons.org/licenses/by-sa/4.0/"))
+            conn.execute(
+                "UPDATE episodes SET published_at='2000-01-01T00:00:00+00:00'"
+                " WHERE pageid BETWEEN 800 AND 825")
         render_chapters(cfg, conn)
         feed_path = render_feed(cfg, conn)
         tree = ET.parse(feed_path)
@@ -4239,6 +4420,9 @@ def cmd_selftest() -> int:
                "episode retains its credited reader")
         ensure(inj[0].findtext("{%s}explicit" % ITUNES_NS) == "false",
                "clean episode carries an item-level clean rating")
+        ensure(inj[0].findtext("link") ==
+               "https://example.test/podcast/episodes/201/",
+               "feed item links to the stable episode page")
         description = inj[0].findtext("description") or ""
         ensure("Original recording: https://commons.wikimedia.org/" in description
                and "License: CC BY-SA 4.0" in description,
@@ -4269,18 +4453,45 @@ def cmd_selftest() -> int:
                "slideshow data attribute escaped")
         ensure("class=\"vote\"" in idx and "class=\"cmts\"" in idx,
                "social widgets rendered")
-        ensure("data-api=\"api\"" in idx, "api base wired to page")
+        ensure("data-api=\"https://example.test/podcast/api\"" in idx,
+               "absolute API base works from nested pages")
         ensure("Curated &amp; maintained by Test Person." in idx,
                "maintainer credit rendered and escaped")
         ensure("Recording on Commons" in idx and "CC BY-SA 4.0" in idx,
                "site retains Commons source and license links")
         ensure("EXPLICIT" in idx, "site labels explicit episodes")
+        ensure(idx.count("<article class=\"ep\"") == 25,
+               "first listing page is capped at 25 episodes")
+        ensure("Page 1 of 2" in idx and
+               "https://example.test/podcast/page/2/" in idx,
+               "first listing page links to numbered pagination")
+        page_two_path = os.path.join(cfg.web_dir, "page", "2", "index.html")
+        ensure(os.path.isfile(page_two_path), "second listing page generated")
+        page_two = open(page_two_path, encoding="utf-8").read()
+        ensure(page_two.count("<article class=\"ep\"") == 9
+               and "Page 2 of 2" in page_two
+               and "https://example.test/podcast/" in page_two,
+               "second listing page contains the remaining episodes and navigation")
+        episode_path = os.path.join(
+            cfg.web_dir, "episodes", "201", "index.html")
+        ensure(os.path.isfile(episode_path), "stable episode page generated")
+        episode_page = open(episode_path, encoding="utf-8").read()
+        ensure("rel=\"canonical\" href=\"https://example.test/podcast/episodes/201/\""
+               in episode_page and "id=\"episode-201\"" in episode_page,
+               "episode page carries its canonical URL and anchor")
+        ensure("Recording on Commons" in episode_page
+               and "class=\"vote\"" in episode_page
+               and "preload=\"none\"" in episode_page,
+               "episode page retains sources, social controls, and lazy audio")
         arch = open(os.path.join(cfg.web_dir, "archive.html"), encoding="utf-8").read()
         ensure("Curated &amp; maintained by Test Person." in arch,
                "maintainer credit rendered in archive footer")
         for marker in ("id=\"results\"", "id=\"sort\"", "id=\"readers\"",
                        "id=\"q\"", "value=\"FA\""):
             ensure(marker in arch, "archive control present: " + marker)
+        ensure("a.href=e.url||e.article||e.mp3" in arch
+               and '(e.t+" "+e.rd)' in arch,
+               "archive search keeps its filters and uses episode permalinks")
         eps = json.loads(open(os.path.join(cfg.web_dir, "episodes.json"),
                               encoding="utf-8").read())
         by_id = {ep["id"]: ep for ep in eps}
@@ -4291,8 +4502,10 @@ def cmd_selftest() -> int:
                "episodes.json carries rating and imagery")
         ensure(by_id[203]["explicit"] == 1 and by_id[203]["ni"] == 0,
                "episodes.json exposes the rating while suppressing imagery")
+        ensure(by_id[201]["url"] == "episodes/201/",
+               "episodes.json exposes a stable result URL")
         for key in ("id", "t", "rd", "cls", "dur", "rec", "pub", "mp3",
-                    "explicit", "sum"):
+                    "url", "explicit", "sum"):
             ensure(key in by_id[201], "episodes.json key " + key)
 
     def t_rebuild_deterministic():
@@ -4300,13 +4513,20 @@ def cmd_selftest() -> int:
         conn = cfg_holder["conn"]
         p = os.path.join(cfg.web_dir, "feed.xml")
         cj = os.path.join(cfg.chapters_dir, "301.json")
+        idx = os.path.join(cfg.web_dir, "index.html")
+        ep = os.path.join(cfg.web_dir, "episodes", "201", "index.html")
         render_chapters(cfg, conn)
         render_feed(cfg, conn)
-        first, first_c = open(p, "rb").read(), open(cj, "rb").read()
+        render_site(cfg, conn)
+        first = (open(p, "rb").read(), open(cj, "rb").read(),
+                 open(idx, "rb").read(), open(ep, "rb").read())
         render_chapters(cfg, conn)
         render_feed(cfg, conn)
-        ensure(open(p, "rb").read() == first and open(cj, "rb").read() == first_c,
-               "feed + chapters are pure functions of the database")
+        render_site(cfg, conn)
+        second = (open(p, "rb").read(), open(cj, "rb").read(),
+                  open(idx, "rb").read(), open(ep, "rb").read())
+        ensure(second == first,
+               "feed, chapters, listings, and episode pages are deterministic")
 
     check("slugify safety", t_slugify)
     check("text helpers", t_text_helpers)

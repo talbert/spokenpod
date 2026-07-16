@@ -21,6 +21,12 @@ Two programs, no framework:
   text, reader name, article quality rating, audio length, recording year,
   publish date, and vote score, with eight sort orders. Client-side over a
   single `episodes.json`, so the server stays static files.
+* **Stable episode pages** (`episodes/<Commons page ID>/`): permanent,
+  shareable pages with the player, article and license links, imagery, votes,
+  and comments. Feed items and archive results link to these pages without
+  changing episode GUIDs or enclosure URLs.
+* **Static pagination**: the main site shows 25 episodes per page by default,
+  with numbered newer/older navigation under `page/<number>/`.
 * **Article imagery**: for each episode, the pipeline finds the enwiki
   article revision that was current when the recording was first uploaded,
   extracts that revision's images (Wikimedia Commons files only), and
@@ -191,6 +197,8 @@ minute; a fully drained archive lands around 30-35 GB.
 plus live vote aggregates, and filters entirely in the browser. The rating
 filter has a "?" bucket for episodes whose article has no assessment or no
 longer exists. Sorting by "highest score" uses up-votes minus down-votes.
+Pagination does not limit or alter search: every published episode remains in
+`episodes.json`, and each result opens its stable episode page.
 
 ## Votes and comments: the design judgment
 
@@ -287,8 +295,9 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * `run` does everything `refresh` does and selects prepared archive recordings
   close to the remaining `target_minutes_per_day`. New uploads always bypass
   the target and the archive safety ceiling.
-* `rebuild` re-renders chapters JSON, feed, site, and episodes.json from the
-  database without touching the network.
+* `rebuild` re-renders chapters JSON, feed, paginated listings, permanent
+  episode pages, archive, and episodes.json from the database without touching
+  the network.
 * Logs: `/var/lib/spokenpod/spokenpod.log` (rotating). Lock file prevents
   overlapping runs; cron's `flock` is belt and braces.
 * Idempotent target: repeated `run` calls count duration already published in
