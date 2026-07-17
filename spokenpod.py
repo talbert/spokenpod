@@ -107,7 +107,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -313,6 +313,280 @@ def fallback_title(commons_title: str) -> str:
 def normalize_episode_title(title: str) -> str:
     """Turn MediaWiki URL-style underscores into display-title spaces."""
     return re.sub(r"\s+", " ", (title or "").replace("_", " ")).strip()
+
+
+_PART_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+
+# A handful of section-based recordings do not expose an ordinary part number.
+# Keep these explicit and reviewable; ordinary multipart names use the parser.
+_MULTIPART_OVERRIDES: Dict[str, Tuple[str, int]] = {
+    "File:Wikipedia Audio - Cooper Union (Overview & History).wav":
+        ("cooper-union-2018", 100),
+    "File:Wikipedia Audio - Cooper Union (Financial Support).wav":
+        ("cooper-union-2018", 200),
+    "File:Wikipedia Audio - Cooper Union (Academics, et al.).wav":
+        ("cooper-union-2018", 300),
+    "File:OTE99 Intro Section 123.ogg": ("over-the-edge-1999", 100),
+    "File:OTE99 Section 45.ogg": ("over-the-edge-1999", 200),
+    "File:OTE99 Section 6.ogg": ("over-the-edge-1999", 300),
+    "File:OTE99 Section 7.ogg": ("over-the-edge-1999", 400),
+    "File:SummerSlam2003 Intro 12 260808.ogg": ("summerslam-2003", 100),
+    "File:SummerSlam2003 34 260808.ogg": ("summerslam-2003", 200),
+    "File:SummerSlam2003 56 260808.ogg": ("summerslam-2003", 300),
+    "File:Declaration of Independence Part 1.ogg":
+        ("us-declaration-of-independence", 100),
+    "File:United States Declaration of Independence Part 2.ogg":
+        ("us-declaration-of-independence", 200),
+    "File:En-Søren Kierkegaard-article.ogg":
+        ("soren-kierkegaard-2007", 100),
+    "File:En-Søren Kierkegaard-article2.ogg":
+        ("soren-kierkegaard-2007", 200),
+}
+
+# These trailing numbers denote a remaster, alternate recording, or test rather
+# than a continuation. Commons' file descriptions make that distinction clear.
+_NON_MULTIPART_NUMBERED = {
+    "File:CocknBallTorture2.oga",
+    "File:En-Hong Kong-article2.ogg",
+    "File:Fireworks Music 3.ogg",
+    "File:Flame test 2.ogg",
+    "File:Lamellibrachia2.ogg",
+}
+
+
+def _commons_stem(commons_title: str) -> str:
+    text = re.sub(r"^File:", "", commons_title or "", flags=re.IGNORECASE)
+    return re.sub(r"\.[A-Za-z0-9]{1,5}$", "", text).replace("_", " ").strip()
+
+
+def _series_key(text: str) -> str:
+    value = unicodedata.normalize("NFKD", text or "")
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    value = value.casefold().replace("_", " ")
+    value = re.sub(r"^file\s*:\s*", "", value)
+    value = re.sub(r"^en(?:glish)?[\s_-]+", "", value)
+    value = re.sub(r"\barticle\b", " ", value)
+    return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+
+def _part_order(number: int, letter: str = "") -> int:
+    suffix = (ord(letter.casefold()) - ord("a") + 1) if letter else 0
+    return number * 100 + suffix
+
+
+def multipart_marker(commons_title: str) -> Optional[Tuple[str, int]]:
+    """Return a normalized series key and sortable part number from a filename."""
+    if commons_title in _MULTIPART_OVERRIDES:
+        return _MULTIPART_OVERRIDES[commons_title]
+    if commons_title in _NON_MULTIPART_NUMBERED:
+        return None
+    stem = _commons_stem(commons_title)
+
+    match = re.search(
+        r"\b(?:part|pt)\s*[-._ ]*(\d+)\s*of\s*\d+\b", stem,
+        flags=re.IGNORECASE)
+    if match:
+        base = stem[:match.start()] + " " + stem[match.end():]
+        return _series_key(base), _part_order(int(match.group(1)))
+
+    match = re.search(r"(\d+)\s*of\s*(\d+)", stem, flags=re.IGNORECASE)
+    if match:
+        base = stem[:match.start()] + " " + stem[match.end():]
+        return _series_key(base), _part_order(int(match.group(1)))
+
+    match = re.search(
+        r"\b(?:part|pt)\s*[-._ ]*(\d+)([a-z])?\b", stem,
+        flags=re.IGNORECASE)
+    if match:
+        base = stem[:match.start()] + " " + stem[match.end():]
+        return (_series_key(base),
+                _part_order(int(match.group(1)), match.group(2) or ""))
+
+    match = re.search(
+        r"\bpart\s+(one|two|three|four|five|six|seven|eight|nine|ten)\b",
+        stem, flags=re.IGNORECASE)
+    if match:
+        base = stem[:match.start()] + " " + stem[match.end():]
+        return _series_key(base), _part_order(_PART_WORDS[match.group(1).casefold()])
+
+    match = re.search(r"(?:^|[\s_-])p\s*(\d+)([a-z])?$", stem,
+                      flags=re.IGNORECASE)
+    if match:
+        base = stem[:match.start()] + " " + stem[match.end():]
+        return (_series_key(base),
+                _part_order(int(match.group(1)), match.group(2) or ""))
+
+    match = re.search(r"\bsection\s+(\d+)\b", stem, flags=re.IGNORECASE)
+    if match:
+        return _series_key(stem[:match.start()]), _part_order(int(match.group(1)))
+
+    # Covers names such as African Union2 and CalvinAndHobbes1. It only forms
+    # a series when another catalog row supplies the same base key.
+    match = re.search(r"(?<![\dv])(\d{1,2})([a-z]?)$", stem,
+                      flags=re.IGNORECASE)
+    if match:
+        return (_series_key(stem[:match.start()]),
+                _part_order(int(match.group(1)), match.group(2) or ""))
+    return None
+
+
+def multipart_series_info(rows: Iterable[sqlite3.Row]
+                          ) -> Dict[int, Dict[str, Any]]:
+    """Identify real multipart groups without grouping ordinary re-recordings."""
+    catalog = {int(row["pageid"]): row for row in rows}
+    marked: Dict[int, Tuple[str, int]] = {}
+    parent: Dict[int, int] = {}
+    signatures: Dict[str, List[int]] = {}
+
+    for pid, row in catalog.items():
+        marker = multipart_marker(row["commons_title"])
+        if not marker or not marker[0]:
+            continue
+        marked[pid] = marker
+        parent[pid] = pid
+        signatures.setdefault("file:" + marker[0], []).append(pid)
+        article_key = _series_key(row["article_title"] or "")
+        if article_key:
+            signatures.setdefault("article:" + article_key, []).append(pid)
+
+    def find(pid: int) -> int:
+        while parent[pid] != pid:
+            parent[pid] = parent[parent[pid]]
+            pid = parent[pid]
+        return pid
+
+    def union(left: int, right: int) -> None:
+        a, b = find(left), find(right)
+        if a != b:
+            parent[b] = a
+
+    for pids in signatures.values():
+        for pid in pids[1:]:
+            union(pids[0], pid)
+
+    components: Dict[int, List[int]] = {}
+    for pid in marked:
+        components.setdefault(find(pid), []).append(pid)
+
+    # An unnumbered file is part 1 only when one established series matches it
+    # and that series does not already have a part 1. This picks up Angry Birds,
+    # Space Shuttle Challenger, Ottoman Empire, and similar naming conventions.
+    attached: Dict[int, int] = {}
+    for root, pids in components.items():
+        if any(order // 100 == 1 for _, order in (marked[pid] for pid in pids)):
+            continue
+        file_keys = {marked[pid][0] for pid in pids}
+        article_keys = {_series_key(catalog[pid]["article_title"] or "")
+                        for pid in pids}
+        article_keys.discard("")
+        matches = []
+        for pid, row in catalog.items():
+            if pid in marked or pid in attached:
+                continue
+            stem_key = _series_key(_commons_stem(row["commons_title"]))
+            article_key = _series_key(row["article_title"] or "")
+            if stem_key in file_keys or (article_key and article_key in article_keys):
+                matches.append(pid)
+        if len(matches) == 1:
+            pid = matches[0]
+            attached[pid] = root
+            marked[pid] = (next(iter(file_keys)), 100)
+            pids.append(pid)
+
+    info: Dict[int, Dict[str, Any]] = {}
+    for root, pids in components.items():
+        if len(pids) < 2:
+            continue
+        group_rank = min(float(catalog[pid]["drip_rank"]) for pid in pids)
+        total = max(marked[pid][1] // 100 for pid in pids)
+        group_key = min(marked[pid][0] for pid in pids)
+        for pid in pids:
+            order = marked[pid][1]
+            main, suffix = divmod(order, 100)
+            part = str(main) + (chr(ord("A") + suffix - 1) if suffix else "")
+            info[pid] = {
+                "key": group_key, "rank": group_rank, "order": order,
+                "part": part, "total": total,
+            }
+    return info
+
+
+def order_archive_rows(conn: sqlite3.Connection,
+                       rows: Iterable[sqlite3.Row]) -> List[sqlite3.Row]:
+    values = list(rows)
+    catalog = conn.execute(
+        "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts"
+        " FROM episodes").fetchall()
+    info = multipart_series_info(catalog)
+
+    def key(row: sqlite3.Row) -> Tuple[Any, ...]:
+        series = info.get(int(row["pageid"]))
+        if not series:
+            return (float(row["drip_rank"]), 0, "", int(row["pageid"]))
+        return (series["rank"], series["order"],
+                row["first_upload_ts"] or "", int(row["pageid"]))
+    return sorted(values, key=key)
+
+
+def sequence_publishable_rows(conn: sqlite3.Connection,
+                              rows: Iterable[sqlite3.Row]) -> List[sqlite3.Row]:
+    """Order rows and hold continuations whose earlier parts are unavailable."""
+    values = order_archive_rows(conn, rows)
+    candidate_ids = {int(row["pageid"]) for row in values}
+    catalog = conn.execute(
+        "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts,status"
+        " FROM episodes").fetchall()
+    info = multipart_series_info(catalog)
+    members: Dict[str, List[sqlite3.Row]] = {}
+    for row in catalog:
+        series = info.get(int(row["pageid"]))
+        if series:
+            members.setdefault(series["key"], []).append(row)
+
+    available = []
+    for row in values:
+        series = info.get(int(row["pageid"]))
+        if not series:
+            available.append(row)
+            continue
+        blocked = any(
+            info[int(other["pageid"])]["order"] < series["order"]
+            and other["status"] != ST_PUBLISHED
+            and int(other["pageid"]) not in candidate_ids
+            for other in members[series["key"]]
+        )
+        if not blocked:
+            available.append(row)
+    return available
+
+
+def multipart_batch_dependencies(conn: sqlite3.Connection,
+                                 rows: Iterable[sqlite3.Row]) -> Dict[int, set]:
+    """Map each candidate to its earlier, still-unpublished series members."""
+    values = list(rows)
+    catalog = conn.execute(
+        "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts,status"
+        " FROM episodes").fetchall()
+    info = multipart_series_info(catalog)
+    dependencies: Dict[int, set] = {}
+    for row in values:
+        pid = int(row["pageid"])
+        series = info.get(pid)
+        if not series:
+            continue
+        required = {
+            int(other["pageid"])
+            for other in catalog
+            if info.get(int(other["pageid"]), {}).get("key") == series["key"]
+            and info[int(other["pageid"])]["order"] < series["order"]
+            and other["status"] != ST_PUBLISHED
+        }
+        if required:
+            dependencies[pid] = required
+    return dependencies
 
 
 def best_class(assessments: Optional[Dict[str, Any]]) -> str:
@@ -2355,24 +2629,33 @@ def pick_new_uploads(cfg: Config, conn: sqlite3.Connection) -> List[int]:
 def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
                             limit: int) -> List[int]:
     rows = conn.execute(
-        "SELECT pageid FROM episodes WHERE is_new_upload=0 AND status IN (?,?)"
-        " AND attempts < ? ORDER BY drip_rank ASC LIMIT ?",
-        (ST_DISCOVERED, ST_ERROR, cfg.max_attempts, limit)).fetchall()
-    return [r["pageid"] for r in rows]
+        "SELECT * FROM episodes WHERE is_new_upload=0 AND status IN (?,?)"
+        " AND attempts < ?",
+        (ST_DISCOVERED, ST_ERROR, cfg.max_attempts)).fetchall()
+    return [r["pageid"] for r in order_archive_rows(conn, rows)[:limit]]
 
 
 def prepared_archive_rows(cfg: Config, conn: sqlite3.Connection) -> List[sqlite3.Row]:
     if not cfg.review_enabled:
-        return conn.execute(
+        rows = conn.execute(
             "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
-            " AND duration_s>0 ORDER BY drip_rank ASC LIMIT ?",
-            (ST_PREPARED, cfg.selection_pool)).fetchall()
-    placeholders = ",".join("?" for _ in REVIEW_READY)
-    return conn.execute(
+            " AND duration_s>0", (ST_PREPARED,)).fetchall()
+    else:
+        placeholders = ",".join("?" for _ in REVIEW_READY)
+        rows = conn.execute(
+            "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
+            " AND duration_s>0 AND content_review IN (%s)" % placeholders,
+            (ST_PREPARED,) + REVIEW_READY).fetchall()
+    return sequence_publishable_rows(conn, rows)[:cfg.selection_pool]
+
+
+def prepared_archive_preview_rows(cfg: Config,
+                                  conn: sqlite3.Connection) -> List[sqlite3.Row]:
+    """Include unscreened prepared rows while respecting held predecessors."""
+    rows = conn.execute(
         "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
-        " AND duration_s>0 AND content_review IN (%s)"
-        " ORDER BY drip_rank ASC LIMIT ?" % placeholders,
-        (ST_PREPARED,) + REVIEW_READY + (cfg.selection_pool,)).fetchall()
+        " AND duration_s>0", (ST_PREPARED,)).fetchall()
+    return sequence_publishable_rows(conn, rows)[:cfg.selection_pool]
 
 
 def screen_prepared_archive_pool(cfg: Config, session: requests.Session,
@@ -2385,8 +2668,8 @@ def screen_prepared_archive_pool(cfg: Config, session: requests.Session,
     while True:
         rows = conn.execute(
             "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
-            " AND duration_s>0 ORDER BY drip_rank ASC LIMIT ?",
-            (ST_PREPARED, cfg.selection_pool)).fetchall()
+            " AND duration_s>0", (ST_PREPARED,)).fetchall()
+        rows = sequence_publishable_rows(conn, rows)[:cfg.selection_pool]
         unscreened = [row for row in rows
                       if (not row["content_review"]
                           or (row["content_review"] == REVIEW_AUTO_CLEAN
@@ -2411,7 +2694,9 @@ def screen_prepared_archive_pool(cfg: Config, session: requests.Session,
 
 
 def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
-                          min_count: int, max_count: int) -> List[sqlite3.Row]:
+                          min_count: int, max_count: int,
+                          dependencies: Optional[Dict[int, set]] = None
+                          ) -> List[sqlite3.Row]:
     """Choose a close duration match while always advancing the first row."""
     if target_seconds <= 0 and min_count <= 0:
         return []
@@ -2419,6 +2704,9 @@ def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
     if not candidates or max_count <= 0:
         return []
     max_count = max(min_count, max_count)
+    dependencies = dependencies or {}
+    if dependencies.get(int(candidates[0]["pageid"])):
+        return []
     target = max(0, int(round(target_seconds)))
     first_total = int(round(float(candidates[0]["duration_s"])))
     # (count, sum capped at target) -> (actual sum, tuple of row indexes).
@@ -2426,9 +2714,13 @@ def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
         (1, min(first_total, target)): (first_total, (0,))}
     for idx, row in enumerate(candidates[1:], start=1):
         duration = int(round(float(row["duration_s"])))
+        required = dependencies.get(int(row["pageid"]), set())
         additions: Dict[Tuple[int, int], Tuple[int, Tuple[int, ...]]] = {}
         for (count, _), (actual, indexes) in list(states.items()):
             if count >= max_count:
+                continue
+            if required and not required.issubset(
+                    {int(candidates[i]["pageid"]) for i in indexes}):
                 continue
             new_actual = actual + duration
             key = (count + 1, min(new_actual, target))
@@ -2563,13 +2855,15 @@ def select_and_publish(cfg: Config, session: requests.Session,
 
     tried = set()
     batch: List[sqlite3.Row] = []
+    dependencies: Dict[int, set] = {}
     while True:
         screened = screen_prepared_archive_pool(cfg, session, conn)
         stats["held"] += screened["held"]
         stats["failed"] += screened["failed"]
         rows = prepared_archive_rows(cfg, conn)
+        dependencies = multipart_batch_dependencies(conn, rows)
         batch = choose_duration_batch(
-            rows, needed_seconds, min_needed, max_remaining)
+            rows, needed_seconds, min_needed, max_remaining, dependencies)
         batch_seconds = sum(float(row["duration_s"] or 0) for row in batch)
         sufficient = (len(batch) >= min_needed and batch_seconds >= needed_seconds)
         if sufficient or len(rows) >= min(cfg.selection_pool, max_remaining):
@@ -2587,6 +2881,17 @@ def select_and_publish(cfg: Config, session: requests.Session,
     log.info("runtime balance: -%s; selected %d archive episode(s), %s",
              hms(needed_seconds), len(batch), hms(planned_seconds))
     for row in batch:
+        required = dependencies.get(int(row["pageid"]), set())
+        if required:
+            placeholders = ",".join("?" for _ in required)
+            waiting = conn.execute(
+                "SELECT COUNT(*) FROM episodes WHERE pageid IN (%s)"
+                " AND status<>?" % placeholders,
+                tuple(required) + (ST_PUBLISHED,)).fetchone()[0]
+            if waiting:
+                log.warning("archive deferred: %s is waiting for an earlier part",
+                            row["commons_title"])
+                continue
         if publish_prepared(cfg, session, conn, row["pageid"]):
             stats["archive_published"] += 1
         else:
@@ -3864,11 +4169,20 @@ def cmd_status(cfg: Config) -> int:
         prepared["n"], hms(float(prepared["seconds"] or 0)),
         float(prepared["bytes"] or 0) / 1073741824.0,
         shutil.disk_usage(cfg.data_dir).free / 1073741824.0))
+    series_info = multipart_series_info(conn.execute(
+        "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts"
+        " FROM episodes").fetchall())
+    series_count = len({item["key"] for item in series_info.values()})
+    print("  multipart sequencing: %d series, %d recording(s) kept in order" % (
+        series_count, len(series_info)))
     print("\n  next 5 in the drip:")
-    for row in prepared_archive_rows(cfg, conn)[:5]:
+    for row in prepared_archive_preview_rows(cfg, conn)[:5]:
         value = row["duration_s"] or row["source_duration_s"]
         duration = " (%s)" % hms(float(value)) if value else ""
-        print("    %s [%s]%s" % (row["commons_title"], row["status"], duration))
+        series = series_info.get(int(row["pageid"]))
+        part = (", part %s/%d" % (series["part"], series["total"])) if series else ""
+        print("    %s [%s%s]%s" % (
+            row["commons_title"], row["status"], part, duration))
     errs = conn.execute(
         "SELECT commons_title, last_error FROM episodes WHERE status=? AND"
         " attempts >= ? LIMIT 5", (ST_ERROR, cfg.max_attempts)).fetchall()
@@ -4220,8 +4534,10 @@ def cmd_selftest() -> int:
         cfg_holder["cfg"] = cfg
         conn = db_connect(cfg)
         cfg_holder["conn"] = conn
-        for i, rank in enumerate([0.4, 0.1, 0.9, 0.2], start=1):
-            _fake_episode(conn, cfg, i, "Archive %d" % i, published=False,
+        for i, (title, rank) in enumerate(zip(
+                ("Archive Alpha", "Archive Bravo", "Archive Charlie", "Archive Delta"),
+                (0.4, 0.1, 0.9, 0.2)), start=1):
+            _fake_episode(conn, cfg, i, title, published=False,
                           with_file=False, rank=rank)
         _fake_episode(conn, cfg, 99, "Fresh Upload", published=False,
                       with_file=False, is_new=1)
@@ -4785,6 +5101,72 @@ def cmd_selftest() -> int:
         ensure(second == first,
                "feed, chapters, listings, and episode pages are deterministic")
 
+    def t_multipart_ordering():
+        series_tmp = os.path.join(tmp, "multipart-ordering")
+        os.makedirs(series_tmp, exist_ok=True)
+        cfg = _selftest_config(series_tmp)
+        cfg.ensure_dirs()
+        conn = db_connect(cfg)
+        for pid, title, rank in (
+                (201, "Jcaesar-pt1", 0.80),
+                (202, "Jcaesar-pt2", 0.01),
+                (203, "Jcaesar-pt3", 0.90),
+                (204, "Unrelated", 0.02),
+                (205, "Angry Birds", 0.70),
+                (206, "Angry Birds 2of2-article", 0.50)):
+            _fake_episode(conn, cfg, pid, title, published=False,
+                          with_file=False, rank=rank)
+        ensure(pick_archive_candidates(cfg, conn, 6)
+               == [201, 202, 203, 204, 205, 206],
+               "multipart groups occupy their earliest random slot in part order")
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,duration_s=?,content_review=?",
+                (ST_PREPARED, 300.0, REVIEW_AUTO_CLEAN))
+        rows = prepared_archive_rows(cfg, conn)
+        ensure([row["pageid"] for row in rows]
+               == [201, 202, 203, 204, 205, 206],
+               "prepared multipart rows use the same stable ordering")
+        info = multipart_series_info(conn.execute(
+            "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts"
+            " FROM episodes").fetchall())
+        ensure(info[201]["part"] == "1" and info[203]["total"] == 3,
+               "pt filenames expose useful part labels")
+        ensure(info[205]["part"] == "1" and info[206]["part"] == "2",
+               "an unnumbered first file joins a numbered continuation")
+        ensure(multipart_marker("File:Narration - Bukkake v2.ogg") is None,
+               "version numbers do not form multipart series")
+        ensure(multipart_marker("File:Lamellibrachia2.ogg") is None,
+               "reviewed remasters do not form multipart series")
+        with conn:
+            for pid, duration in ((201, 100.0), (202, 1000.0),
+                                  (203, 500.0), (204, 500.0)):
+                conn.execute("UPDATE episodes SET duration_s=? WHERE pageid=?",
+                             (duration, pid))
+        rows = prepared_archive_rows(cfg, conn)
+        chosen = choose_duration_batch(
+            rows, 600, 1, 12, multipart_batch_dependencies(conn, rows))
+        ensure([row["pageid"] for row in chosen] == [201, 204],
+               "duration matching cannot skip from part 1 to part 3")
+        with conn:
+            conn.execute("UPDATE episodes SET content_review='' WHERE pageid=201")
+        ready = prepared_archive_rows(cfg, conn)
+        ensure([row["pageid"] for row in ready]
+               == [204, 205, 206],
+               "a screened continuation waits for its unscreened first part")
+        preview = prepared_archive_preview_rows(cfg, conn)
+        ensure([row["pageid"] for row in preview]
+               == [201, 202, 203, 204, 205, 206],
+               "the queue preview still leads with the unscreened first part")
+        with conn:
+            conn.execute("UPDATE episodes SET status=? WHERE pageid=201",
+                         (ST_REVIEW,))
+        preview = prepared_archive_preview_rows(cfg, conn)
+        ensure([row["pageid"] for row in preview]
+               == [204, 205, 206],
+               "a held first part also holds its continuations")
+        conn.close()
+
     check("slugify safety", t_slugify)
     check("text helpers", t_text_helpers)
     check("contract helpers", t_contracts)
@@ -4792,6 +5174,7 @@ def cmd_selftest() -> int:
     check("article image extractor", t_extractor)
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
+    check("multipart archive sequencing", t_multipart_ordering)
     check("persistent runtime credit ledger", t_runtime_credit_ledger)
     check("content review gate", t_content_review_gate)
     check("deterministic content scanner + published audit",

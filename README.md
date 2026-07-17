@@ -302,7 +302,11 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   `target_minutes_per_day` against the persistent runtime balance, and selects
   prepared archive recordings only when the balance is negative. New uploads
   always publish immediately, bypass the archive safety ceiling, and credit
-  their complete runtime to the balance.
+  their complete runtime to the balance. Multipart archive recordings keep the
+  earliest random slot assigned to any member of the series, then publish in
+  part order from that point. A continuation waits if an earlier part is held
+  or has not passed content screening; an intervening runtime-credit pause can
+  still place successive parts on different eligible archive days.
 * `rebuild` re-renders chapters JSON, feed, paginated listings, permanent
   episode pages, archive, and episodes.json from the database without touching
   the network.
@@ -312,7 +316,7 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   if `run` is repeated. Surplus minutes carry forward; two 45-minute new uploads
   leave 60 minutes of credit after that day's target and pause the next two
   archive batches. Missed scheduler days do not create a catch-up flood.
-* Feed/site are pure functions of the database; `selftest` (19 checks)
+* Feed/site are pure functions of the database; `selftest` (20 checks)
   verifies this plus injection-safety, drip math, transcode, image ops,
   extractor behavior, and chapters. Run it after any edit.
 
@@ -320,8 +324,6 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 
 * Reader attribution comes from Commons metadata (Artist/uploader); a
   minority of files credit "a Wikipedia volunteer".
-* Multi-part recordings (Part 1/Part 2) publish as separate episodes as they
-  surface in the drip, not adjacent.
 * `itunes:duration` and enclosure length are exact, but apps showing chapter
   titles will show caption text truncated to 80 chars.
 * Vote totals are honest-effort, not tamper-proof (see above).

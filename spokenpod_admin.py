@@ -61,6 +61,8 @@ def config_paths(config_path: str) -> Dict[str, str]:
         raise RuntimeError("The podcast data and web paths are not configured.")
     social_db = (cp.get("social", "db_file", fallback="") or "").strip()
     return {
+        "title": (cp.get("show", "title",
+                         fallback="Spoken Wikipedia Podcast") or "").strip(),
         "data": data_dir,
         "web": web_dir,
         "catalog": os.path.join(data_dir, "spokenpod.db"),
@@ -209,7 +211,7 @@ class Admin:
 
     def header(self, subtitle: str = "Admin") -> None:
         clear()
-        print("SPOKEN WIKIPEDIA DAILY")
+        print((self.paths["title"] or "Spoken Wikipedia Podcast").upper())
         print(subtitle)
         rule("=")
 
