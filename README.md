@@ -59,10 +59,14 @@ sudo mkdir -p /opt/spokenpod /etc/spokenpod
 sudo install -d -o YOUR_USER /var/lib/spokenpod /var/www/podcast
 sudo cp spokenpod.py social_api.py cron-dispatch.sh /opt/spokenpod/
 sudo cp config.example.ini /etc/spokenpod/config.ini
+sudo install -d /var/www/podcast/art
+sudo install -m 0644 assets/cover-podcast.jpg /var/www/podcast/art/cover-podcast.jpg
+sudo install -m 0644 assets/favicon.ico /var/www/podcast/favicon.ico
+sudo install -m 0644 assets/favicon-16.png assets/favicon-32.png \
+  assets/apple-touch-icon.png /var/www/podcast/art/
 sudo nano /etc/spokenpod/config.ini        # title, author, contact, base URL, salt
 python3 /opt/spokenpod/spokenpod.py selftest
 python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini init
-# cover art: square JPEG, 1400-3000 px -> /var/www/podcast/art/cover.jpg
 python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run
 ```
 
@@ -229,13 +233,13 @@ CLI: `pending`, `approve ID..`, `reject ID..`, `delete ID..`,
 
 ## Before submitting to Apple/Spotify
 
-1. **Register a domain you own first.** The feed URL you submit is the show's
-   permanent identity. `latrian.dyndns.org` works technically, but it bakes a
-   third party into that identity, exactly the FeedBurner mistake with a
-   different logo. With your own domain, every future server move is a DNS
-   edit and nothing else. Optionally put Cloudflare's free tier in front:
-   hides the home IP, absorbs feed polling.
-2. Put cover art at `art/cover.jpg` (square, 1400-3000 px). Keep the private
+1. Submit the direct source feed, not FeedBurner:
+   `https://latrian.dyndns.org/podcast/feed.xml`. A later host or URL change is
+   handled with the migration procedure below while preserving every GUID.
+2. Verify the installed cover art at `art/cover-podcast.jpg` (square,
+   1400-3000 px), with
+   `favicon.ico`, `art/favicon-16.png`, `art/favicon-32.png`, and
+   `art/apple-touch-icon.png` for the site. Keep the private
    show contact current in Apple Podcasts Connect. Spotify verifies externally
    hosted shows by emailing the public RSS address, so set
    `verification_email` to a dedicated project mailbox while submitting or

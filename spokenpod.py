@@ -101,13 +101,13 @@ except ImportError:  # pragma: no cover
     raise
 
 try:
-    from mutagen.id3 import (APIC, CHAP, CTOC, ID3, TIT2, CTOCFlags,
+    from mutagen.id3 import (APIC, CHAP, CTOC, ID3, TALB, TIT2, CTOCFlags,
                              ID3NoHeaderError)
     HAVE_MUTAGEN = True
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -2131,6 +2131,8 @@ def embed_id3_chapters(cfg: Config, path: str, row: sqlite3.Row) -> None:
         tags.delall("CHAP")
         tags.delall("CTOC")
         tags.delall("APIC")
+        tags.delall("TALB")
+        tags.add(TALB(encoding=3, text=[cfg.title]))
         art_path = os.path.join(cfg.ep_art_dir, "%d.jpg" % row["pageid"])
         if row["has_art"] and os.path.isfile(art_path):
             with open(art_path, "rb") as fh:
@@ -3073,13 +3075,22 @@ def _page(cfg: Config, title: str, body: str, script: str = "",
         if image_url:
             sharing += "<meta property=\"og:image\" content=\"%s\">" % e(image_url)
     api_url = cfg.base_url + "/" + cfg.social_api_base
+    icons = ("<link rel=\"icon\" href=\"%s/favicon.ico\" sizes=\"any\">"
+             "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" "
+             "href=\"%s/art/favicon-32.png\">"
+             "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" "
+             "href=\"%s/art/favicon-16.png\">"
+             "<link rel=\"apple-touch-icon\" sizes=\"180x180\" "
+             "href=\"%s/art/apple-touch-icon.png\">"
+             % (e(cfg.base_url), e(cfg.base_url), e(cfg.base_url),
+                e(cfg.base_url)))
     doc = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-           "<title>%s</title>%s%s"
+           "<title>%s</title>%s%s%s"
            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"%s\" href=\"%s\">"
            "<style>%s</style></head>"
            "<body data-api=\"%s\" data-social=\"%s\"><main>%s</main>%s</body></html>"
-           % (e(title), canonical, sharing, e(cfg.title), e(cfg.feed_url), SITE_CSS,
+           % (e(title), canonical, sharing, icons, e(cfg.title), e(cfg.feed_url), SITE_CSS,
               e(api_url), social, body, js))
     return doc.encode("utf-8")
 
@@ -4607,6 +4618,9 @@ def cmd_selftest() -> int:
         chaps = tags.getall("CHAP")
         ensure(len(chaps) == 3, "3 CHAP frames embedded, got %d" % len(chaps))
         ensure(len(tags.getall("CTOC")) == 1, "one CTOC frame")
+        ensure(tags.get("TALB") is not None
+               and str(tags.get("TALB")) == cfg.title,
+               "publication refreshes the prepared MP3 album title")
         ensure(any(f.FrameID == "APIC" for f in chaps[0].sub_frames.values()),
                "chapter carries an image")
 
@@ -4686,6 +4700,9 @@ def cmd_selftest() -> int:
         ensure("<script>" not in raw, "feed XML escaped by construction")
         render_site(cfg, conn)
         idx = open(os.path.join(cfg.web_dir, "index.html"), encoding="utf-8").read()
+        ensure("/favicon.ico" in idx and "/art/favicon-32.png" in idx
+               and "/art/apple-touch-icon.png" in idx,
+               "all generated pages advertise the favicon family")
         ensure("&lt;script&gt;" in idx and "<script>alert" not in idx,
                "HTML output escapes hostile titles")
         ensure("preload=\"none\"" in idx, "audio never preloads (bandwidth)")

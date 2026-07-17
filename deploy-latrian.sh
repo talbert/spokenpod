@@ -30,7 +30,9 @@ say()  { printf '\n== %s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
-for f in spokenpod.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh config.example.ini apache-podcast.conf index.html; do
+for f in spokenpod.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh config.example.ini apache-podcast.conf index.html \
+    assets/cover-podcast.jpg assets/favicon.ico assets/favicon-16.png \
+    assets/favicon-32.png assets/apple-touch-icon.png; do
     [ -f "$HERE/$f" ] || { echo "missing $f next to this script"; exit 1; }
 done
 id "$PIPELINE_USER" >/dev/null 2>&1 || { echo "user $PIPELINE_USER not found; run via sudo from your normal account"; exit 1; }
@@ -79,7 +81,12 @@ say "4/8 state + web directories (all outside the docroot)"
 install -d -o "$PIPELINE_USER" -g "$PIPELINE_USER" -m 0755 /var/lib/spokenpod
 install -d -o www-data        -g www-data          -m 0755 /var/lib/spokenpod/social
 install -d -o "$PIPELINE_USER" -g "$PIPELINE_USER" -m 0755 /var/www/podcast
-echo "ok: /var/lib/spokenpod (pipeline), .../social (www-data), /var/www/podcast"
+install -d -o "$PIPELINE_USER" -g "$PIPELINE_USER" -m 0755 /var/www/podcast/art
+install -m 0644 "$HERE/assets/cover-podcast.jpg" /var/www/podcast/art/cover-podcast.jpg
+install -m 0644 "$HERE/assets/favicon.ico" /var/www/podcast/favicon.ico
+install -m 0644 "$HERE/assets/favicon-16.png" "$HERE/assets/favicon-32.png" \
+    "$HERE/assets/apple-touch-icon.png" /var/www/podcast/art/
+echo "ok: state, social db, podcast web directory, cover art, and icons"
 
 say "5/8 apache fragment (path-scoped to /podcast + /opt/spokenpod only)"
 install -m 0644 "$HERE/apache-podcast.conf" /etc/apache2/conf-available/podcast.conf
@@ -146,7 +153,7 @@ cat <<EOF
 
 DONE. Nothing under p70d was read or written. Next steps, in order:
   1. nano /etc/spokenpod/config.ini      (title, author, contact, base_url)
-  2. put square cover art (1400-3000 px JPEG) at /var/www/podcast/art/cover.jpg
+  2. review the installed cover art at /var/www/podcast/art/cover-podcast.jpg
   3. first run, watched:
        sudo -u $PIPELINE_USER python3 /opt/spokenpod/spokenpod.py \\
             -c /etc/spokenpod/config.ini run
