@@ -9,8 +9,8 @@ optional community votes and comments. Built for a Debian 11-era box
 Two programs, no framework:
 
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
-  genuinely new uploads promptly. One daily `run` selects prepared archive
-  recordings to reach about 30 minutes of total UTC-day audio.
+  genuinely new uploads promptly. One daily `run` uses a persistent runtime
+  balance to average about 30 minutes per Mountain calendar day.
   Single file, stdlib + `requests`, state in one SQLite database.
 * `social_api.py`, a small WSGI app for votes and comments. Optional: the
   site hides those widgets automatically when the API is absent.
@@ -112,8 +112,8 @@ need two distinct matches or three occurrences. A match never automatically
 calls an episode explicit. Missing article links are held too, but linkage-only
 holds are automatically retried (five every two hours by default). If a link
 appears, the full screen runs again and a clean new upload can publish promptly.
-The archive selector fills the daily duration target from later clean recordings,
-so a hold does not block the batch.
+When an archive batch is due, the selector fills its runtime deficit from later
+clean recordings, so a hold does not block the batch.
 
 ```
 python3 /opt/spokenpod/spokenpod.py \
@@ -284,26 +284,29 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   the media, then reports total runtime and storage estimates.
 * `prepare` resumably transcodes archive recordings into private storage;
   `prepare-backlog.sh` runs it at low CPU/I/O priority.
-* `status` shows inventory/preparation progress, today's duration, the next
-  five drip picks, and exhausted-retry errors.
+* `status` shows inventory/preparation progress, today's duration, the runtime
+  credit or deficit, the next five drip picks, and exhausted-retry errors.
 * `review scan` screens the upcoming selection pool; `review pending` lists
   held recordings and the exact evidence that triggered them. `review
   audit-published` performs the report-only retrospective audit.
 * `refresh` scans Commons, immediately publishes new uploads, runs the bounded
   30-day late-link repair queue, and re-renders outputs without advancing the
   archive drip.
-* `run` does everything `refresh` does and selects prepared archive recordings
-  close to the remaining `target_minutes_per_day`. New uploads always bypass
-  the target and the archive safety ceiling.
+* `run` does everything `refresh` does, charges one
+  `target_minutes_per_day` against the persistent runtime balance, and selects
+  prepared archive recordings only when the balance is negative. New uploads
+  always publish immediately, bypass the archive safety ceiling, and credit
+  their complete runtime to the balance.
 * `rebuild` re-renders chapters JSON, feed, paginated listings, permanent
   episode pages, archive, and episodes.json from the database without touching
   the network.
 * Logs: `/var/lib/spokenpod/spokenpod.log` (rotating). Lock file prevents
   overlapping runs; cron's `flock` is belt and braces.
-* Idempotent target: repeated `run` calls count duration already published in
-  the current UTC day; the earliest backlog item is always included to prevent
-  duration matching from starving awkward recordings.
-* Feed/site are pure functions of the database; `selftest` (18 checks)
+* Idempotent target: the balance is charged only once per Mountain date, even
+  if `run` is repeated. Surplus minutes carry forward; two 45-minute new uploads
+  leave 60 minutes of credit after that day's target and pause the next two
+  archive batches. Missed scheduler days do not create a catch-up flood.
+* Feed/site are pure functions of the database; `selftest` (19 checks)
   verifies this plus injection-safety, drip math, transcode, image ops,
   extractor behavior, and chapters. Run it after any edit.
 

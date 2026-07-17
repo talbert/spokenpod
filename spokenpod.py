@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spokenpod 2.4 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+spokenpod 2.6 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
 into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
 with search, per-episode article imagery, and optional community votes/comments.
 
@@ -14,7 +14,8 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
     prepare   enrich + download + transcode archive audio into private storage
     screen    deterministic title/category/text signals pause for human review
     select    all genuinely-new uploads immediately; one daily archive batch
-              targets total minutes already published in the current UTC day
+              spends a persistent runtime balance averaging the configured
+              number of minutes per accounting-timezone day
     enrich    imageinfo (url/sha1/license/reader/first-upload) + globalusage or
               a verified filename fallback -> article; enwiki extract + quality;
               the article revision
@@ -36,9 +37,9 @@ Design contracts (HDZ):
     excluded, published, error, gone}; `prepared` audio is private and
     `published` audio exists in the web directory with mp3_file/mp3_bytes/
     duration_s populated.
-  * Archive publishing is idempotent: runs count seconds already published
-    today (UTC) and fill only the remaining target. `refresh` skips the archive
-    selection entirely while still publishing every new upload.
+  * Archive publishing is idempotent: a persistent runtime balance is charged
+    once per accounting-timezone day and credited by every published episode.
+    `refresh` skips archive selection while still publishing every new upload.
   * feed.xml, chapters JSON, episodes.json, listings, and permanent episode
     pages derive only from database state; a rebuild yields byte-identical output.
   * `assert` is never load-bearing (stripped under -O); require()/ensure()
@@ -85,12 +86,13 @@ import time
 import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime
 from html.parser import HTMLParser
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     import requests
@@ -105,7 +107,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -413,6 +415,14 @@ class Config:
         # [pipeline]
         self.target_minutes_per_day = getint(
             "pipeline", "target_minutes_per_day", 30, 1, 1440)
+        self.accounting_timezone_name = get(
+            "pipeline", "accounting_timezone", "UTC")
+        try:
+            self.accounting_timezone = ZoneInfo(self.accounting_timezone_name)
+        except ZoneInfoNotFoundError:
+            self.accounting_timezone = ZoneInfo("UTC")
+            problems.append("[pipeline] accounting_timezone is not a known "
+                            "IANA timezone (e.g. America/Denver or UTC)")
         self.min_episodes_per_day = getint(
             "pipeline", "min_episodes_per_day", 1, 0, 100)
         legacy_max = getint("pipeline", "archive_per_run", 12, 1, 100)
@@ -674,6 +684,129 @@ def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
     with conn:
         conn.execute("INSERT INTO meta(k,v) VALUES(?,?) "
                      "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, value))
+
+
+RUNTIME_CREDIT_KEY = "runtime_credit_seconds_v1"
+RUNTIME_CREDIT_DAY_KEY = "runtime_credit_day_v1"
+
+
+def accounting_day(cfg: Config, when: Optional[datetime] = None) -> date:
+    current = when or utcnow()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(cfg.accounting_timezone).date()
+
+
+def accounting_day_bounds(cfg: Config, day: date) -> Tuple[str, str]:
+    start = datetime(day.year, day.month, day.day,
+                     tzinfo=cfg.accounting_timezone)
+    end = start + timedelta(days=1)
+    return iso(start), iso(end)
+
+
+def published_today_metrics(cfg: Config, conn: sqlite3.Connection,
+                            when: Optional[datetime] = None,
+                            is_new_upload: Optional[bool] = None
+                            ) -> Tuple[int, float]:
+    start, end = accounting_day_bounds(cfg, accounting_day(cfg, when))
+    query = ("SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) seconds"
+             " FROM episodes WHERE published_at>=? AND published_at<?")
+    params: List[Any] = [start, end]
+    if is_new_upload is not None:
+        query += " AND is_new_upload=?"
+        params.append(int(is_new_upload))
+    row = conn.execute(query, params).fetchone()
+    return int(row["n"]), float(row["seconds"] or 0)
+
+
+def archive_published_today(cfg: Config, conn: sqlite3.Connection,
+                            when: Optional[datetime] = None) -> int:
+    count, _ = published_today_metrics(
+        cfg, conn, when=when, is_new_upload=False)
+    return count
+
+
+def runtime_credit_state(conn: sqlite3.Connection
+                         ) -> Optional[Tuple[float, date]]:
+    raw_balance = meta_get(conn, RUNTIME_CREDIT_KEY)
+    raw_day = meta_get(conn, RUNTIME_CREDIT_DAY_KEY)
+    if raw_balance is None and raw_day is None:
+        return None
+    try:
+        require(raw_balance is not None and raw_day is not None,
+                "runtime credit metadata is complete")
+        return float(raw_balance), date.fromisoformat(raw_day)
+    except (ValueError, ContractViolation):
+        log.error("runtime credit metadata is invalid; rebuilding at next daily run")
+        with conn:
+            conn.execute("DELETE FROM meta WHERE k IN (?,?)",
+                         (RUNTIME_CREDIT_KEY, RUNTIME_CREDIT_DAY_KEY))
+        return None
+
+
+def _write_runtime_credit(conn: sqlite3.Connection, balance: float,
+                          through_day: date) -> None:
+    conn.execute(
+        "INSERT INTO meta(k,v) VALUES(?,?)"
+        " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (RUNTIME_CREDIT_KEY, "%.6f" % balance))
+    conn.execute(
+        "INSERT INTO meta(k,v) VALUES(?,?)"
+        " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (RUNTIME_CREDIT_DAY_KEY, through_day.isoformat()))
+
+
+def credit_published_runtime(conn: sqlite3.Connection, seconds: float) -> None:
+    """Credit a release when the ledger exists; initialization scans history."""
+    state = runtime_credit_state(conn)
+    if state is None:
+        return
+    balance, through_day = state
+    _write_runtime_credit(conn, balance + max(0.0, float(seconds)), through_day)
+
+
+def runtime_credit_for_archive_run(
+        cfg: Config, conn: sqlite3.Connection,
+        when: Optional[datetime] = None) -> float:
+    """Charge one daily target and return credit (positive) or deficit.
+
+    The first run migrates existing feed history into the ledger. Later runs
+    debit at most once for each distinct accounting date. If the server misses
+    days, the next run debits one day rather than publishing a catch-up flood.
+    """
+    today = accounting_day(cfg, when)
+    target = cfg.target_minutes_per_day * 60.0
+    state = runtime_credit_state(conn)
+    if state is None:
+        rows = conn.execute(
+            "SELECT duration_s,published_at FROM episodes"
+            " WHERE published_at IS NOT NULL AND duration_s>0").fetchall()
+        published_seconds = sum(float(row["duration_s"] or 0) for row in rows)
+        days = [accounting_day(cfg, parse_iso(row["published_at"]))
+                for row in rows]
+        first_day = min(days) if days else today
+        charged_days = max(1, (today - first_day).days + 1)
+        balance = published_seconds - charged_days * target
+        with conn:
+            _write_runtime_credit(conn, balance, today)
+        log.info("runtime credit initialized from %d release(s) over %d day(s): %s%s",
+                 len(rows), charged_days, "+" if balance >= 0 else "-",
+                 hms(abs(balance)))
+        return balance
+
+    balance, through_day = state
+    if today > through_day:
+        skipped_days = (today - through_day).days - 1
+        balance -= target
+        with conn:
+            _write_runtime_credit(conn, balance, today)
+        if skipped_days > 0:
+            log.info("runtime credit advanced one day after %d missed scheduler day(s)",
+                     skipped_days)
+    elif today < through_day:
+        log.warning("accounting date %s precedes ledger date %s; no debit applied",
+                    today, through_day)
+    return balance
 
 
 def get_epoch(cfg: Config, conn: sqlite3.Connection) -> datetime:
@@ -2175,6 +2308,7 @@ def publish_prepared(cfg: Config, session: requests.Session,
                 "UPDATE episodes SET status=?, mp3_bytes=?, published_at=?,"
                 " attempts=0, last_error=NULL, updated_at=? WHERE pageid=?",
                 (ST_PUBLISHED, size, now, now, pageid))
+            credit_published_runtime(conn, float(row["duration_s"]))
         log.info("published: %s (%s%s)", row["episode_title"], hms(row["duration_s"]),
                  ", %d image(s)" % len(json.loads(row["images_json"] or "[]"))
                  if row["images_json"] else "")
@@ -2210,21 +2344,6 @@ def pick_new_uploads(cfg: Config, conn: sqlite3.Connection) -> List[int]:
             (ST_DISCOVERED, ST_ERROR, cfg.max_attempts,
              ST_PREPARED)).fetchall()
     return [r["pageid"] for r in rows]
-
-
-def archive_published_today(conn: sqlite3.Connection) -> int:
-    return conn.execute(
-        "SELECT COUNT(*) AS n FROM episodes WHERE is_new_upload=0"
-        " AND published_at IS NOT NULL AND date(published_at)=date('now')"
-    ).fetchone()["n"]
-
-
-def published_today_metrics(conn: sqlite3.Connection) -> Tuple[int, float]:
-    row = conn.execute(
-        "SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) seconds FROM episodes"
-        " WHERE published_at IS NOT NULL AND date(published_at)=date('now')"
-    ).fetchone()
-    return int(row["n"]), float(row["seconds"] or 0)
 
 
 def pick_archive_candidates(cfg: Config, conn: sqlite3.Connection,
@@ -2421,17 +2540,18 @@ def select_and_publish(cfg: Config, session: requests.Session,
     if not include_archive:
         return stats
 
-    today_count, today_seconds = published_today_metrics(conn)
-    target = cfg.target_minutes_per_day * 60.0
-    needed_seconds = max(0.0, target - today_seconds)
-    min_needed = max(0, cfg.min_episodes_per_day - today_count)
-    max_remaining = max(0, cfg.max_archive_per_day - archive_published_today(conn))
-    if needed_seconds <= 0 and min_needed <= 0:
-        log.info("daily target already met: %d episode(s), %s", today_count,
-                 hms(today_seconds))
+    balance = runtime_credit_for_archive_run(cfg, conn)
+    needed_seconds = max(0.0, -balance)
+    min_needed = cfg.min_episodes_per_day
+    max_remaining = max(
+        0, cfg.max_archive_per_day - archive_published_today(cfg, conn))
+    if needed_seconds <= 0:
+        covered_runs = int(balance // (cfg.target_minutes_per_day * 60.0))
+        log.info("archive paused: %s runtime credit covers %d future daily run(s)",
+                 hms(balance), covered_runs)
         return stats
     if max_remaining <= 0:
-        log.warning("daily target short by %s, but archive safety cap is reached",
+        log.warning("runtime balance short by %s, but archive safety cap is reached",
                     hms(needed_seconds))
         return stats
 
@@ -2458,8 +2578,8 @@ def select_and_publish(cfg: Config, session: requests.Session,
             stats["failed"] += 1
 
     planned_seconds = sum(float(row["duration_s"] or 0) for row in batch)
-    log.info("daily target: %s published, need %s; selected %d archive episode(s), %s",
-             hms(today_seconds), hms(needed_seconds), len(batch), hms(planned_seconds))
+    log.info("runtime balance: -%s; selected %d archive episode(s), %s",
+             hms(needed_seconds), len(batch), hms(planned_seconds))
     for row in batch:
         if publish_prepared(cfg, session, conn, row["pageid"]):
             stats["archive_published"] += 1
@@ -3691,16 +3811,26 @@ def cmd_status(cfg: Config) -> int:
         known_days = backlog_seconds / max(60.0, cfg.target_minutes_per_day * 60.0)
         print("  archive backlog: %d (~%.1f years of inventoried audio at %d min/day)"
               % (pend, known_days / 365.25, cfg.target_minutes_per_day))
-    print("  daily target: at least %d episode(s) and %d minutes; archive cap %d"
-          % (cfg.min_episodes_per_day, cfg.target_minutes_per_day,
-             cfg.max_archive_per_day))
-    today_count, today_seconds = published_today_metrics(conn)
-    new_today = conn.execute(
-        "SELECT COUNT(*) n FROM episodes WHERE is_new_upload=1 AND"
-        " published_at IS NOT NULL AND date(published_at)=date('now')"
-    ).fetchone()["n"]
-    print("  published today (UTC): %d episode(s), %s (%d archive + %d new)" % (
-        today_count, hms(today_seconds), archive_published_today(conn), new_today))
+    print("  runtime target: %d minutes/day in %s; archive batch min %d, cap %d"
+          % (cfg.target_minutes_per_day, cfg.accounting_timezone_name,
+             cfg.min_episodes_per_day, cfg.max_archive_per_day))
+    credit = runtime_credit_state(conn)
+    if credit is None:
+        print("  archive runtime balance: initializes from feed history at next run")
+    else:
+        balance, through_day = credit
+        label = "credit" if balance >= 0 else "deficit"
+        covered = int(max(0.0, balance) //
+                      (cfg.target_minutes_per_day * 60.0))
+        print("  archive runtime balance: %s %s through %s (%d daily run(s) covered)"
+              % (label, hms(abs(balance)), through_day, covered))
+    today_count, today_seconds = published_today_metrics(cfg, conn)
+    new_today, _ = published_today_metrics(
+        cfg, conn, is_new_upload=True)
+    archive_today = archive_published_today(cfg, conn)
+    print("  published today (%s): %d episode(s), %s (%d archive + %d new)" % (
+        cfg.accounting_timezone_name, today_count, hms(today_seconds),
+        archive_today, new_today))
     print("  inventory: %d/%d durations, %.1f hours, %.1f GiB source,"
           " %.1f GiB estimated staging" % (
               int(totals["known"]), int(totals["total"]),
@@ -3768,6 +3898,7 @@ def _selftest_config(tmp: str) -> "Config":
             "category = Society & Culture\n"
             "[source]\ncontact = a@example.test\n"
             "[pipeline]\ntarget_minutes_per_day = 30\n"
+            "accounting_timezone = America/Denver\n"
             "min_episodes_per_day = 1\nmax_archive_per_day = 12\n"
             "selection_pool = 40\nprepare_min_free_gb = 1\n"
             "[content]\nscan_recorded_revision = false\n"
@@ -3897,14 +4028,17 @@ def cmd_selftest() -> int:
             fh.write("[show]\ntitle=t\ndescription=d\nauthor=a\n"
                      "base_url=http://insecure\n"
                      "enclosure_prefix=ftp://x\n"
-                     "[source]\ncontact=\n[social]\nmoderation=maybe\n"
+                     "[source]\ncontact=\n"
+                     "[pipeline]\naccounting_timezone=Mars/Olympus\n"
+                     "[social]\nmoderation=maybe\n"
                      "[paths]\ndata_dir=rel\nweb_dir=/w\n")
         try:
             Config(bad)
             raise AssertionError("bad config accepted")
         except FatalError as exc:
             for needle in ("https://", "contact", "absolute",
-                           "enclosure_prefix", "moderation"):
+                           "enclosure_prefix", "accounting_timezone",
+                           "moderation"):
                 ensure(needle in str(exc), "reports problem: " + needle)
 
     def t_article_resolution():
@@ -4104,9 +4238,10 @@ def cmd_selftest() -> int:
         with conn:
             conn.execute("UPDATE episodes SET status=?,duration_s=?,published_at=?"
                          " WHERE pageid=2", (ST_PUBLISHED, 600.0, iso(utcnow())))
-        ensure(archive_published_today(conn) == 1, "today's publishes counted")
-        ensure(published_today_metrics(conn) == (1, 600.0),
-               "UTC-day duration accounting")
+        ensure(archive_published_today(cfg, conn) == 1,
+               "today's archive publishes counted")
+        ensure(published_today_metrics(cfg, conn) == (1, 600.0),
+               "accounting-timezone duration metrics")
         with conn:  # pageid 2 has no mp3 file; put it back so later tests are clean
             conn.execute("UPDATE episodes SET status=?, published_at=NULL"
                          " WHERE pageid=2", (ST_DISCOVERED,))
@@ -4119,6 +4254,96 @@ def cmd_selftest() -> int:
                "database migration stores the human-readable title")
         with conn:
             conn.execute("DELETE FROM episodes WHERE pageid=98")
+
+    def t_runtime_credit_ledger():
+        ledger_tmp = os.path.join(tmp, "runtime-ledger")
+        os.makedirs(ledger_tmp, exist_ok=True)
+        cfg = _selftest_config(ledger_tmp)
+        cfg.ensure_dirs()
+        conn = db_connect(cfg)
+        today = accounting_day(cfg)
+        with conn:
+            _write_runtime_credit(conn, 0.0, today - timedelta(days=1))
+        for pid in (801, 802):
+            _fake_episode(conn, cfg, pid, "Immediate %d" % pid,
+                          published=False, with_file=False, is_new=1)
+            with conn:
+                conn.execute("UPDATE episodes SET duration_s=? WHERE pageid=?",
+                             (45 * 60.0, pid))
+        _fake_episode(conn, cfg, 803, "Archive waiting",
+                      published=False, with_file=False)
+
+        original_process = globals()["process_episode"]
+        original_repair = globals()["repair_recent_published"]
+
+        def fake_process(cfg_arg, session, conn_arg, pageid):
+            row = conn_arg.execute(
+                "SELECT duration_s FROM episodes WHERE pageid=?", (pageid,)
+            ).fetchone()
+            now = iso(utcnow())
+            with conn_arg:
+                conn_arg.execute(
+                    "UPDATE episodes SET status=?,published_at=?,updated_at=?"
+                    " WHERE pageid=?",
+                    (ST_PUBLISHED, now, now, pageid))
+                credit_published_runtime(conn_arg, float(row["duration_s"]))
+            return True
+
+        def no_repairs(cfg_arg, session, conn_arg):
+            return {"checked": 0, "completed": 0,
+                    "unresolved": 0, "failed": 0}
+
+        globals()["process_episode"] = fake_process
+        globals()["repair_recent_published"] = no_repairs
+        try:
+            stats = select_and_publish(cfg, object(), conn)
+        finally:
+            globals()["process_episode"] = original_process
+            globals()["repair_recent_published"] = original_repair
+
+        state = runtime_credit_state(conn)
+        ensure(stats["new_published"] == 2,
+               "every immediate upload publishes before archive selection")
+        ensure(stats["archive_published"] == 0,
+               "immediate runtime credit pauses the archive")
+        ensure(state is not None and state[0] == 60 * 60.0
+               and state[1] == today,
+               "two 45-minute uploads leave two days of runtime credit")
+        ensure(conn.execute(
+            "SELECT status FROM episodes WHERE pageid=803").fetchone()[0]
+            == ST_DISCOVERED, "archive episode remains queued while credit exists")
+
+        noon = datetime(today.year, today.month, today.day, 12,
+                        tzinfo=cfg.accounting_timezone)
+        ensure(runtime_credit_for_archive_run(
+            cfg, conn, noon + timedelta(days=1)) == 30 * 60.0,
+            "first waiting day spends half the credit")
+        ensure(runtime_credit_for_archive_run(
+            cfg, conn, noon + timedelta(days=2)) == 0.0,
+            "second waiting day spends the remaining credit")
+        ensure(runtime_credit_for_archive_run(
+            cfg, conn, noon + timedelta(days=3)) == -30 * 60.0,
+            "archive becomes due on the third following day")
+        ensure(runtime_credit_for_archive_run(
+            cfg, conn, noon + timedelta(days=3)) == -30 * 60.0,
+            "repeated same-day runs do not double-charge the target")
+
+        migration_tmp = os.path.join(tmp, "runtime-ledger-migration")
+        os.makedirs(migration_tmp, exist_ok=True)
+        migration_cfg = _selftest_config(migration_tmp)
+        migration_cfg.ensure_dirs()
+        migration_conn = db_connect(migration_cfg)
+        for pid in (811, 812):
+            _fake_episode(migration_conn, migration_cfg, pid,
+                          "Existing %d" % pid, published=True, with_file=False,
+                          is_new=1)
+            with migration_conn:
+                migration_conn.execute(
+                    "UPDATE episodes SET duration_s=? WHERE pageid=?",
+                    (45 * 60.0, pid))
+        ensure(runtime_credit_for_archive_run(
+            migration_cfg, migration_conn) == 60 * 60.0,
+            "first run initializes credit from existing feed history")
 
     def t_content_review_gate():
         cfg = cfg_holder["cfg"]
@@ -4535,6 +4760,7 @@ def cmd_selftest() -> int:
     check("article image extractor", t_extractor)
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
+    check("persistent runtime credit ledger", t_runtime_credit_ledger)
     check("content review gate", t_content_review_gate)
     check("deterministic content scanner + published audit",
           t_deterministic_content_scanner)
