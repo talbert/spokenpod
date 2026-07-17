@@ -107,7 +107,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
@@ -392,6 +392,7 @@ class Config:
         self.description = get("show", "description", req=True)
         self.author = get("show", "author", req=True)
         self.maintainer_credit = get("show", "maintainer_credit", "")
+        self.verification_email = get("show", "verification_email", "")
         self.language = get("show", "language", "en")
         self.category = get("show", "category", "Society & Culture")
         self.subcategory = get("show", "subcategory", "")
@@ -526,6 +527,9 @@ class Config:
                             "(Apple/Spotify require TLS)")
         if self.enclosure_prefix and not self.enclosure_prefix.startswith("https://"):
             problems.append("[show] enclosure_prefix must start with https://")
+        if (self.verification_email and not re.fullmatch(
+                r"[^@\s]+@[^@\s]+\.[^@\s]+", self.verification_email)):
+            problems.append("[show] verification_email must be a valid email address")
         if not self.categories:
             problems.append("[source] categories must list at least one Commons category")
         for d in (self.data_dir, self.web_dir):
@@ -2703,6 +2707,10 @@ def render_feed(cfg: Config, conn: sqlite3.Connection) -> str:
     if rows:
         _sub(ch, "lastBuildDate", rfc2822(parse_iso(rows[0]["published_at"])))
     _sub(ch, "{%s}author" % ITUNES_NS, cfg.author)
+    if cfg.verification_email:
+        owner = _sub(ch, "{%s}owner" % ITUNES_NS)
+        _sub(owner, "{%s}name" % ITUNES_NS, cfg.author)
+        _sub(owner, "{%s}email" % ITUNES_NS, cfg.verification_email)
     _sub(ch, "{%s}image" % ITUNES_NS, attrib={"href": artwork_url})
     img = _sub(ch, "image")
     _sub(img, "url", artwork_url)
@@ -3894,6 +3902,7 @@ def _selftest_config(tmp: str) -> "Config":
         fh.write(
             "[show]\ntitle = Selftest Show\ndescription = d\nauthor = a\n"
             "maintainer_credit = Curated & maintained by Test Person.\n"
+            "verification_email = verify@example.test\n"
             "base_url = https://example.test/podcast\n"
             "category = Society & Culture\n"
             "[source]\ncontact = a@example.test\n"
@@ -4027,6 +4036,7 @@ def cmd_selftest() -> int:
         with open(bad, "w") as fh:
             fh.write("[show]\ntitle=t\ndescription=d\nauthor=a\n"
                      "base_url=http://insecure\n"
+                     "verification_email=not-an-email\n"
                      "enclosure_prefix=ftp://x\n"
                      "[source]\ncontact=\n"
                      "[pipeline]\naccounting_timezone=Mars/Olympus\n"
@@ -4037,7 +4047,8 @@ def cmd_selftest() -> int:
             raise AssertionError("bad config accepted")
         except FatalError as exc:
             for needle in ("https://", "contact", "absolute",
-                           "enclosure_prefix", "accounting_timezone",
+                           "enclosure_prefix", "verification_email",
+                           "accounting_timezone",
                            "moderation"):
                 ensure(needle in str(exc), "reports problem: " + needle)
 
@@ -4627,8 +4638,12 @@ def cmd_selftest() -> int:
                "channel title present")
         ensure(chan.findtext("{%s}author" % ITUNES_NS) == "a",
                "channel uses the configured public byline")
-        ensure(chan.find("{%s}owner" % ITUNES_NS) is None,
-               "deprecated public itunes:owner metadata omitted")
+        owner = chan.find("{%s}owner" % ITUNES_NS)
+        ensure(owner is not None
+               and owner.findtext("{%s}name" % ITUNES_NS) == "a"
+               and owner.findtext("{%s}email" % ITUNES_NS)
+               == "verify@example.test",
+               "optional public owner block exposes the verification mailbox")
         items = chan.findall("item")
         titles = [i.findtext("title") for i in items]
         ensure(all(t != "Ghost Episode" for t in titles),

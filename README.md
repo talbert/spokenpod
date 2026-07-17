@@ -235,10 +235,12 @@ CLI: `pending`, `approve ID..`, `reject ID..`, `delete ID..`,
    different logo. With your own domain, every future server move is a DNS
    edit and nothing else. Optionally put Cloudflare's free tier in front:
    hides the home IP, absorbs feed polling.
-2. Put cover art at `art/cover.jpg` (square, 1400-3000 px), and keep the
-   private show contact current in Apple Podcasts Connect and Spotify for
-   Creators. Owner names and email addresses are intentionally not emitted
-   in the public RSS feed.
+2. Put cover art at `art/cover.jpg` (square, 1400-3000 px). Keep the private
+   show contact current in Apple Podcasts Connect. Spotify verifies externally
+   hosted shows by emailing the public RSS address, so set
+   `verification_email` to a dedicated project mailbox while submitting or
+   claiming the show. When configured, SpokenPod emits the standard
+   `itunes:owner`/`itunes:email` block; the public show byline remains `author`.
 3. Validate: https://podba.se/validate/ or https://castfeedvalidator.com
 4. Submit the feed URL to Apple Podcasts Connect and Spotify for Creators;
    everything else (Overcast, Pocket Casts, etc.) syndicates from Apple's
