@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import gzip
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -21,7 +23,10 @@ ROOT = Path(__file__).resolve().parent
 SPOKENPOD = ROOT / "spokenpod.py"
 SOCIAL_API = ROOT / "social_api.py"
 DEFAULT_CONFIG = "/etc/spokenpod/config.ini"
+APACHE_LOG_DIR = Path("/var/log/apache2")
 WIDTH = 76
+PODCAST_REQUEST = re.compile(
+    r'"(?:GET|HEAD|POST|PUT|DELETE|OPTIONS|PATCH) /podcast(?:[/ ?]|$)')
 
 
 def clear() -> None:
@@ -168,6 +173,27 @@ def parse_ids(value: str) -> Optional[List[str]]:
     return list(dict.fromkeys(parts))
 
 
+def apache_access_logs(log_dir: Path = APACHE_LOG_DIR) -> List[Path]:
+    """Return Apache access logs from oldest to newest."""
+    paths = list(log_dir.glob("access.log*"))
+    return sorted(paths, key=lambda path: path.stat().st_mtime)
+
+
+def merge_access_logs(paths: Sequence[Path], output: Any,
+                      podcast_only: bool) -> int:
+    """Merge plain and compressed rotations into one GoAccess input."""
+    written = 0
+    for path in paths:
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if podcast_only and not PODCAST_REQUEST.search(line):
+                    continue
+                output.write(line)
+                written += 1
+    return written
+
+
 class Admin:
     def __init__(self, config_path: str):
         self.config = config_path
@@ -209,6 +235,49 @@ class Admin:
             print("\nCancelled.")
             return 130
 
+    def traffic_command(self, podcast_only: bool) -> int:
+        executable = shutil.which("goaccess")
+        if not executable:
+            print("GoAccess is not installed.")
+            return 1
+        try:
+            paths = apache_access_logs()
+            if not paths:
+                print("No Apache access logs were found.")
+                return 1
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", prefix="spokenpod-traffic-",
+                    suffix=".log") as merged:
+                requests = merge_access_logs(paths, merged, podcast_only)
+                merged.flush()
+                if not requests:
+                    print("No matching requests were found in the retained logs.")
+                    return 0
+                cmd = [
+                    executable, merged.name,
+                    "--no-global-config",
+                    "--log-format=COMBINED",
+                    "--date-format=%d/%b/%Y",
+                    "--time-format=%T",
+                    "--agent-list",
+                    "--http-method=yes",
+                    "--http-protocol=yes",
+                    "--no-query-string",
+                    "--static-file=.mp3",
+                ]
+                return subprocess.run(cmd, check=False).returncode
+        except PermissionError:
+            print("Apache's traffic logs are not readable by this account.")
+            print("Run once: sudo usermod -aG adm talbert")
+            print("Then sign out of Latrian and reconnect.")
+            return 1
+        except (OSError, gzip.BadGzipFile) as exc:
+            print("Could not prepare the traffic report: %s" % exc)
+            return 1
+        except KeyboardInterrupt:
+            print("\nCancelled.")
+            return 130
+
     def header(self, subtitle: str = "Admin") -> None:
         clear()
         print((self.paths["title"] or "Spoken Wikipedia Podcast").upper())
@@ -237,7 +306,8 @@ class Admin:
             print("1. Content moderation")
             print("2. Moderate comments")
             print("3. Full podcast status")
-            print("4. Maintenance")
+            print("4. Traffic reports")
+            print("5. Maintenance")
             print("0. Exit")
             choice = ask("\nChoose: ")
             if choice == "1":
@@ -249,9 +319,27 @@ class Admin:
                 self.podcast_command("status")
                 pause()
             elif choice == "4":
+                self.traffic_menu()
+            elif choice == "5":
                 self.maintenance_menu()
             elif choice in ("0", "q", "quit", "exit"):
                 clear()
+                return
+
+    def traffic_menu(self) -> None:
+        while True:
+            self.header("Traffic reports")
+            print("1. Podcast traffic")
+            print("2. All web traffic")
+            print("0. Back")
+            choice = ask("\nChoose: ")
+            if choice == "1":
+                self.traffic_command(podcast_only=True)
+                pause()
+            elif choice == "2":
+                self.traffic_command(podcast_only=False)
+                pause()
+            elif choice in ("0", "b", "back"):
                 return
 
     def moderation_menu(self) -> None:
@@ -564,6 +652,26 @@ def selftest() -> int:
         check("duration formatting", duration(3671) == "1:01:11")
         check("comment id parsing", parse_ids("3, 2 3") == ["3", "2"])
         check("invalid ids", parse_ids("1 nope") is None)
+        log_dir = Path(temp) / "logs"
+        log_dir.mkdir()
+        old_log = log_dir / "access.log.1.gz"
+        current_log = log_dir / "access.log"
+        with gzip.open(old_log, "wt", encoding="utf-8") as handle:
+            handle.write('1.2.3.4 - - [01/Jan/2026:00:00:00 -0700] '
+                         '"GET /podcast/feed.xml HTTP/1.1" 200 10 "-" "App"\n')
+        with open(current_log, "w", encoding="utf-8") as handle:
+            handle.write('1.2.3.4 - - [02/Jan/2026:00:00:00 -0700] '
+                         '"GET / HTTP/1.1" 200 10 "-" "Browser"\n')
+        os.utime(old_log, (1, 1))
+        os.utime(current_log, (2, 2))
+        check("access log ordering", apache_access_logs(log_dir) == [
+            old_log, current_log])
+        with tempfile.TemporaryFile(mode="w+") as merged:
+            count = merge_access_logs(
+                apache_access_logs(log_dir), merged, podcast_only=True)
+            merged.seek(0)
+            check("podcast traffic filtering", count == 1
+                  and "/podcast/feed.xml" in merged.read())
     finally:
         shutil.rmtree(temp, ignore_errors=True)
     print("%d check(s) failed" % len(failures) if failures
