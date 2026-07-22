@@ -315,6 +315,22 @@ def normalize_episode_title(title: str) -> str:
     return re.sub(r"\s+", " ", (title or "").replace("_", " ")).strip()
 
 
+def choose_episode_title(conn: sqlite3.Connection, pageid: int,
+                         article_title: str, commons_title: str) -> str:
+    """Prefer the article title while keeping duplicate titles distinct."""
+    base_title = normalize_episode_title(
+        article_title or fallback_title(commons_title))
+    episode_title = base_title
+    clash = conn.execute(
+        "SELECT COUNT(*) AS n FROM episodes WHERE episode_title=? AND pageid<>?",
+        (episode_title, pageid)).fetchone()["n"]
+    if clash:
+        fb = fallback_title(commons_title)
+        episode_title = "%s (%s)" % (
+            base_title, fb if fb != base_title else str(pageid))
+    return episode_title
+
+
 _PART_WORDS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
@@ -1708,15 +1724,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         if rev_id:
             rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
 
-    base_title = normalize_episode_title(
-        article_title or fallback_title(row["commons_title"]))
-    episode_title = base_title
-    clash = conn.execute(
-        "SELECT COUNT(*) AS n FROM episodes WHERE episode_title=? AND pageid<>?",
-        (episode_title, pageid)).fetchone()["n"]
-    if clash:
-        fb = fallback_title(row["commons_title"])
-        episode_title = "%s (%s)" % (base_title, fb if fb != base_title else str(pageid))
+    episode_title = choose_episode_title(
+        conn, pageid, article_title, row["commons_title"])
 
     with conn:
         conn.execute(
@@ -1799,12 +1808,19 @@ def refresh_article_association_for_publish(
                    if rev_id else None)
     article_url = article_url or (
         "https://en.wikipedia.org/wiki/" + quote(article.replace(" ", "_")))
+    episode_title = row["episode_title"]
+    fallback_episode_title = normalize_episode_title(
+        fallback_title(row["commons_title"]))
+    if (not (episode_title or "").strip()
+            or normalize_episode_title(episode_title) == fallback_episode_title):
+        episode_title = choose_episode_title(
+            conn, pageid, article, row["commons_title"])
     with conn:
         conn.execute(
             "UPDATE episodes SET article_title=?,article_url=?,rev_id=?,rev_ts=?,"
-            " rev_url=?,commons_categories_json=?,commons_description=?,"
+            " rev_url=?,episode_title=?,commons_categories_json=?,commons_description=?,"
             " updated_at=? WHERE pageid=?",
-            (article, article_url, rev_id, rev_ts, rev_url,
+            (article, article_url, rev_id, rev_ts, rev_url, episode_title,
              json.dumps(commons_categories, ensure_ascii=False)
              if commons_categories else None,
              commons_description or None, iso(utcnow()), pageid))
@@ -4439,6 +4455,8 @@ def cmd_selftest() -> int:
             ensure(row["rev_id"] == 7654321
                    and row["rev_url"].endswith("oldid=7654321"),
                    "publication recheck pins the recorded article revision")
+            ensure(row["episode_title"] == "Fresh Upload Article",
+                   "publication recheck replaces a filename-derived title")
             ensure(row["status"] == ST_DISCOVERED,
                    "article recheck does not publish or re-transcode audio")
         finally:
