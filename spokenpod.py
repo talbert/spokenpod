@@ -315,22 +315,6 @@ def normalize_episode_title(title: str) -> str:
     return re.sub(r"\s+", " ", (title or "").replace("_", " ")).strip()
 
 
-def choose_episode_title(conn: sqlite3.Connection, pageid: int,
-                         article_title: str, commons_title: str) -> str:
-    """Prefer the article title while keeping duplicate titles distinct."""
-    base_title = normalize_episode_title(
-        article_title or fallback_title(commons_title))
-    episode_title = base_title
-    clash = conn.execute(
-        "SELECT COUNT(*) AS n FROM episodes WHERE episode_title=? AND pageid<>?",
-        (episode_title, pageid)).fetchone()["n"]
-    if clash:
-        fb = fallback_title(commons_title)
-        episode_title = "%s (%s)" % (
-            base_title, fb if fb != base_title else str(pageid))
-    return episode_title
-
-
 _PART_WORDS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
@@ -528,6 +512,126 @@ def multipart_series_info(rows: Iterable[sqlite3.Row]
                 "part": part, "total": total,
             }
     return info
+
+
+def multipart_series_base_titles(rows: Iterable[sqlite3.Row],
+                                 info: Dict[int, Dict[str, Any]]) -> Dict[str, str]:
+    """Pick a stable article title per series (majority, then earliest part)."""
+    votes: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for row in rows:
+        series = info.get(int(row["pageid"]))
+        title = normalize_episode_title(row["article_title"] or "")
+        if not series or not title:
+            continue
+        normalized = _series_key(title)
+        choices = votes.setdefault(series["key"], {})
+        choice = choices.setdefault(normalized, {
+            "count": 0, "order": series["order"], "title": title})
+        choice["count"] += 1
+        choice["order"] = min(choice["order"], series["order"])
+    result = {}
+    for key, choices in votes.items():
+        winner = sorted(
+            choices.values(),
+            key=lambda choice: (-choice["count"], choice["order"],
+                                choice["title"].casefold()))[0]
+        result[key] = winner["title"]
+    return result
+
+
+def multipart_episode_context(
+        conn: sqlite3.Connection, pageid: int,
+        article_title: Optional[str], commons_title: str
+        ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Return this episode's series metadata and the series' article title."""
+    catalog = []
+    for row in conn.execute(
+            "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts"
+            " FROM episodes").fetchall():
+        if int(row["pageid"]) == pageid:
+            current = dict(row)
+            current["article_title"] = article_title
+            current["commons_title"] = commons_title
+            catalog.append(current)
+        else:
+            catalog.append(row)
+    series_info = multipart_series_info(catalog)
+    series = series_info.get(pageid)
+    base_title = None
+    if series:
+        base_title = multipart_series_base_titles(
+            catalog, series_info).get(series["key"])
+    return series, base_title
+
+
+def canonical_multipart_article(
+        conn: sqlite3.Connection, pageid: int,
+        article_title: Optional[str], commons_title: str
+        ) -> Tuple[Optional[str], bool]:
+    """Use the series consensus when one part has a misleading backlink."""
+    series, base_title = multipart_episode_context(
+        conn, pageid, article_title, commons_title)
+    if series and base_title and _series_key(base_title) != _series_key(
+            article_title or ""):
+        return base_title, True
+    return article_title, False
+
+
+def episode_title_choice(conn: sqlite3.Connection, pageid: int,
+                         article_title: str,
+                         commons_title: str) -> Tuple[str, bool]:
+    """Choose a canonical title and report whether it belongs to a series."""
+    base_title = normalize_episode_title(
+        article_title or fallback_title(commons_title))
+    series, series_title = multipart_episode_context(
+        conn, pageid, article_title, commons_title)
+    if series:
+        base_title = series_title or base_title
+        return ("%s (Part %s of %d)" %
+                (base_title, series["part"], series["total"]), True)
+
+    episode_title = base_title
+    clash = conn.execute(
+        "SELECT COUNT(*) AS n FROM episodes WHERE episode_title=? AND pageid<>?",
+        (episode_title, pageid)).fetchone()["n"]
+    if clash:
+        fb = fallback_title(commons_title)
+        episode_title = "%s (%s)" % (
+            base_title, fb if fb != base_title else str(pageid))
+    return episode_title, False
+
+
+def choose_episode_title(conn: sqlite3.Connection, pageid: int,
+                         article_title: str, commons_title: str) -> str:
+    """Prefer the article title while keeping multipart titles explicit."""
+    return episode_title_choice(
+        conn, pageid, article_title, commons_title)[0]
+
+
+def normalize_multipart_episode_titles(conn: sqlite3.Connection) -> int:
+    """Give every resolved member of an established series a part label."""
+    rows = conn.execute(
+        "SELECT pageid,commons_title,article_title,episode_title,drip_rank,"
+        " first_upload_ts FROM episodes").fetchall()
+    info = multipart_series_info(rows)
+    base_titles = multipart_series_base_titles(rows, info)
+    updates = []
+    for row in rows:
+        series = info.get(int(row["pageid"]))
+        if not series or not (row["article_title"] or "").strip():
+            continue
+        base_title = base_titles.get(
+            series["key"], normalize_episode_title(row["article_title"]))
+        desired = "%s (Part %s of %d)" % (
+            base_title, series["part"], series["total"])
+        if row["episode_title"] != desired:
+            updates.append((desired, row["pageid"]))
+    if updates:
+        with conn:
+            conn.executemany(
+                "UPDATE episodes SET episode_title=? WHERE pageid=?", updates)
+        log.info("labeled %d multipart episode title(s)", len(updates))
+    return len(updates)
 
 
 def order_archive_rows(conn: sqlite3.Connection,
@@ -966,6 +1070,7 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
         if name not in columns:
             conn.execute("ALTER TABLE episodes ADD COLUMN %s %s" % (name, decl))
     normalize_stored_episode_titles(conn)
+    normalize_multipart_episode_titles(conn)
     return conn
 
 
@@ -1705,6 +1810,16 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     require(row is not None, "enrich() called for unknown pageid %d" % pageid)
     article_title, article_url = resolve_article(
         cfg, session, page, row["commons_title"])
+    resolved_article = article_title
+    article_title, series_corrected = canonical_multipart_article(
+        conn, pageid, article_title, row["commons_title"])
+    if series_corrected and article_title:
+        article_url = (
+            "https://en.wikipedia.org/wiki/" +
+            quote(article_title.replace(" ", "_")))
+        log.info("multipart article corrected %s: %s -> %s",
+                 row["commons_title"], resolved_article or "unresolved",
+                 article_title)
 
     summary, article_class = "", ""
     rev_id, rev_ts, rev_url = None, None, None
@@ -1785,6 +1900,15 @@ def refresh_article_association_for_publish(
         (ext.get("ImageDescription") or {}).get("value", ""), max_len=5000)
     article, article_url = resolve_article(
         cfg, session, page, row["commons_title"])
+    resolved_article = article
+    article, series_corrected = canonical_multipart_article(
+        conn, pageid, article, row["commons_title"])
+    if series_corrected and article:
+        article_url = (
+            "https://en.wikipedia.org/wiki/" +
+            quote(article.replace(" ", "_")))
+        log.info("multipart article corrected %s: %s -> %s",
+                 row["commons_title"], resolved_article or "unresolved", article)
     if not article:
         with conn:
             conn.execute(
@@ -1811,10 +1935,12 @@ def refresh_article_association_for_publish(
     episode_title = row["episode_title"]
     fallback_episode_title = normalize_episode_title(
         fallback_title(row["commons_title"]))
+    desired_title, is_multipart = episode_title_choice(
+        conn, pageid, article, row["commons_title"])
     if (not (episode_title or "").strip()
-            or normalize_episode_title(episode_title) == fallback_episode_title):
-        episode_title = choose_episode_title(
-            conn, pageid, article, row["commons_title"])
+            or normalize_episode_title(episode_title) == fallback_episode_title
+            or is_multipart):
+        episode_title = desired_title
     with conn:
         conn.execute(
             "UPDATE episodes SET article_title=?,article_url=?,rev_id=?,rev_ts=?,"
@@ -5152,6 +5278,34 @@ def cmd_selftest() -> int:
                "pt filenames expose useful part labels")
         ensure(info[205]["part"] == "1" and info[206]["part"] == "2",
                "an unnumbered first file joins a numbered continuation")
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET article_title='Julius Caesar'"
+                " WHERE pageid BETWEEN 201 AND 203")
+            conn.execute(
+                "UPDATE episodes SET article_title='Angry Birds'"
+                " WHERE pageid=205")
+            conn.execute(
+                "UPDATE episodes SET article_title='Wrong Backlink'"
+                " WHERE pageid=206")
+        ensure(normalize_multipart_episode_titles(conn) == 5,
+               "existing multipart titles are normalized")
+        ensure(conn.execute(
+            "SELECT episode_title FROM episodes WHERE pageid=202"
+        ).fetchone()[0] == "Julius Caesar (Part 2 of 3)",
+            "multipart titles expose the part and total")
+        ensure(choose_episode_title(
+            conn, 203, "Julius Caesar", "File:Jcaesar-pt3.ogg")
+            == "Julius Caesar (Part 3 of 3)",
+            "new multipart titles use the same display convention")
+        ensure(conn.execute(
+            "SELECT episode_title FROM episodes WHERE pageid=206"
+        ).fetchone()[0] == "Angry Birds (Part 2 of 2)",
+            "the earliest part breaks a tied conflicting article backlink")
+        ensure(canonical_multipart_article(
+            conn, 206, "Wrong Backlink", "File:Angry Birds 2of2-article.ogg")
+            == ("Angry Birds", True),
+            "multipart consensus corrects a misleading article backlink")
         ensure(multipart_marker("File:Narration - Bukkake v2.ogg") is None,
                "version numbers do not form multipart series")
         ensure(multipart_marker("File:Lamellibrachia2.ogg") is None,
