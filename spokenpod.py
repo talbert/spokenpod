@@ -256,6 +256,11 @@ _CREDIT_BREAK_RE = re.compile(
 _SPEAKER_LABEL_RE = re.compile(r"(?:^|\s)speakers?\s*:\s*(.+)$", re.IGNORECASE)
 _ARTICLE_AUTHORS_RE = re.compile(
     r"\s+authors\s+of\s+(?:the\s+)?article\b.*$", re.IGNORECASE)
+_LEGACY_UPLOADER_RE = re.compile(
+    r"(?:the\s+)?original\s+uploader\s+was\s+(.+?)\s+at\s+"
+    r"(?:the\s+)?(?:english(?:-language)?\s+wikipedia|"
+    r"en(?:\.wikipedia(?:\.org)?)?)\s*\.?\s*$",
+    re.IGNORECASE)
 
 
 def strip_html(text: str, max_len: int = 300) -> str:
@@ -271,6 +276,8 @@ def reader_from_artist(text: str) -> str:
     Spoken-article uploads sometimes put both ``Speaker: USER`` and an
     ``Authors of the article`` attribution in Artist. Preserve ordinary Artist
     values, but do not flatten that second credit into the reader's name.
+    Legacy transfers may describe the reader as the original uploader; reduce
+    that boilerplate to the uploader's username.
     """
     raw = text or ""
     for part in _CREDIT_BREAK_RE.split(raw):
@@ -287,6 +294,9 @@ def reader_from_artist(text: str) -> str:
         reader = _ARTICLE_AUTHORS_RE.sub("", match.group(1)).strip()
         if reader:
             return reader
+    match = _LEGACY_UPLOADER_RE.fullmatch(plain)
+    if match:
+        return match.group(1).strip()
     return plain
 
 
@@ -4463,6 +4473,16 @@ def cmd_selftest() -> int:
                "compound Commons credit yields only the speaker")
         ensure(reader_from_artist("Speaker: Clay2004 Authors of the article")
                == "Clay2004", "flattened compound credit yields only the speaker")
+        ensure(reader_from_artist(
+            "The original uploader was Mangst at English Wikipedia .") == "Mangst",
+            "legacy English Wikipedia transfer yields the uploader")
+        ensure(reader_from_artist(
+            "Original uploader was <a href='x'>Reader42</a> at the "
+            "English-language Wikipedia.") == "Reader42",
+            "linked legacy transfer yields the uploader")
+        ensure(reader_from_artist(
+            "The original uploader was OldReader at en.wikipedia.org.")
+               == "OldReader", "legacy en.wikipedia transfer yields the uploader")
         ensure(reader_from_artist("<a href='x'>Jane &amp; Joe</a>") == "Jane & Joe",
                "ordinary Commons Artist credit is preserved")
         ensure(fallback_title("File:En-Elizabeth Needham-article.oga")
