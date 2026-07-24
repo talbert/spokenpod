@@ -130,6 +130,10 @@ python3 /opt/spokenpod/spokenpod.py \
   -c /etc/spokenpod/config.ini review exclude PAGEID
 python3 /opt/spokenpod/spokenpod.py \
   -c /etc/spokenpod/config.ini review audit-published
+python3 /opt/spokenpod/spokenpod.py \
+  -c /etc/spokenpod/config.ini association audit
+python3 /opt/spokenpod/spokenpod.py \
+  -c /etc/spokenpod/config.ini association pending
 ```
 
 An explicit approval adds an item-level podcast rating and uses the neutral show
@@ -139,22 +143,28 @@ The published audit is report-only: it records evidence but never unpublishes,
 rerates, redates, renames, or rewrites an episode. Published findings can be
 acknowledged as clean or marked explicit from the admin console. An explicit
 decision rebuilds feed/site metadata while leaving the already-public MP3 alone.
+The article-link audit compares stored associations with Wikidata and records
+disagreements for review. It never changes article links, revisions,
+publication dates, or audio.
 
 ## Admin console
 
 From an SSH session, run `~/spokenpod-admin` for a numbered menu covering held
 recordings, published-audit findings and their evidence, comment moderation,
-podcast status, and guarded maintenance actions. Comment moderation asks for the
-sudo password once because Apache owns that database; the rest runs as the
-normal `talbert` account. The console is terminal-only and does not add an
-internet-facing administration service.
+article-link disagreements and their evidence, podcast status, and guarded
+maintenance actions. Comment moderation asks for the sudo password once because
+Apache owns that database; the rest runs as the normal `talbert` account. The
+console is terminal-only and does not add an internet-facing administration
+service.
 
 ## How images and chapters work (and their honest limits)
 
-For each episode the pipeline takes the **earliest** upload timestamp of the
-Commons file (re-recordings update the latest version; the first version is
-when the reading happened), asks enwiki for the article revision current at
-that moment, and parses that revision's rendered HTML. Images are kept only
+For each episode the pipeline first reads the Commons description for an exact
+historical `oldid` and recording date. If the source does not provide an
+`oldid`, a day-precision recording date selects the article revision; the
+earliest Commons upload timestamp remains the final fallback. Month/year-only
+dates improve display metadata but are not precise enough to claim an exact
+revision. The pipeline parses the selected revision's rendered HTML. Images are kept only
 if they are hosted on Wikimedia Commons (the URL path excludes enwiki's
 local fair-use files by construction), at least `min_px` on their short side
 (kills icons and flags), and within `max_images`. Each is downscaled to
@@ -162,12 +172,16 @@ local fair-use files by construction), at least `min_px` on their short side
 Episode notes link the exact revision permalink ("The article as it stood
 when recorded").
 
-Article association normally comes from Commons globalusage. For a brand-new
-recording whose backlink has not appeared yet, the pipeline derives a candidate
-from names such as `File:En-Super_Pac-Man-article.ogg` and accepts it only when
-the English Wikipedia API resolves that page. Publication rechecks the
-association and recorded revision, so privately prepared audio does not rely on
-years-old link metadata before its article imagery is generated and embedded.
+Article association prefers the explicit English Wikipedia link in the Commons
+file description. Commons `globalusage` remains useful backlink evidence. If
+those do not settle the association, Wikidata property P989 is accepted only
+when the exact audio file maps to one item with one English Wikipedia sitelink;
+a filename-derived candidate remains available and must resolve through the
+English Wikipedia API. Conflicting evidence is stored, shown in the admin
+console, and held for a human decision rather than silently changing what will
+publish. Publication rechecks the association and exact recorded revision, so
+privately prepared audio does not rely on years-old link metadata before its
+article imagery is generated and embedded.
 For the next 30 days, refresh jobs also revisit at most two recently published
 episodes whose article or recorded revision is still missing, with a 24-hour
 per-episode retry interval. A successful late repair regenerates site, feed,

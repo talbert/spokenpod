@@ -94,8 +94,12 @@ def catalog_summary(path: str) -> Dict[str, Any]:
         audit_findings = int(conn.execute(
             "SELECT COUNT(*) n FROM episodes WHERE status='published'"
             " AND content_audit='needs-review'").fetchone()["n"])
+        association_findings = int(conn.execute(
+            "SELECT COUNT(*) n FROM episodes"
+            " WHERE association_audit='needs-review'").fetchone()["n"])
         return {"counts": counts, "latest": dict(latest) if latest else None,
-                "audit_findings": audit_findings}
+                "audit_findings": audit_findings,
+                "association_findings": association_findings}
     finally:
         conn.close()
 
@@ -298,6 +302,9 @@ class Admin:
                 if summary["audit_findings"]:
                     print("Published episodes needing a decision: %d" %
                           summary["audit_findings"])
+                if summary["association_findings"]:
+                    print("Article links needing review: %d" %
+                          summary["association_findings"])
                 if summary["latest"]:
                     print("Latest: %s" % summary["latest"]["episode_title"])
             except (OSError, sqlite3.Error, RuntimeError) as exc:
@@ -349,26 +356,41 @@ class Admin:
                 held = len(content_reviews(self.paths["catalog"]))
                 published = len(published_audit_findings(
                     self.paths["catalog"]))
+                summary = catalog_summary(self.paths["catalog"])
                 print("Held before publication: %-4d  Published findings: %d" %
                       (held, published))
+                print("Article-link disagreements: %d" %
+                      summary["association_findings"])
             except (OSError, sqlite3.Error) as exc:
                 print("Moderation status unavailable: %s" % exc)
             rule()
             print("1. Review held recordings")
             print("2. Review published findings")
-            print("3. Audit newly added published episodes")
-            print("4. Repeat the full published audit")
+            print("3. Show article-link disagreements")
+            print("4. Run the article-link audit")
+            print("5. Audit newly added published episodes")
+            print("6. Repeat the full published audit")
             print("0. Back")
             choice = ask("\nChoose: ")
             if choice == "1":
                 self.review_menu()
             elif choice == "2":
                 self.published_audit_menu()
-            elif choice == "3" and confirm(
+            elif choice == "3":
+                self.header("Article-link disagreements")
+                self.podcast_command("association", "pending")
+                pause()
+            elif choice == "4" and confirm(
+                    "Compare the catalog with Wikidata now? "
+                    "Podcast links and audio will not change."):
+                self.header("Article-link audit")
+                self.podcast_command("association", "audit")
+                pause()
+            elif choice == "5" and confirm(
                     "Run the report-only audit now? Public audio will not change."):
                 self.podcast_command("review", "audit-published")
                 pause()
-            elif choice == "4" and confirm(
+            elif choice == "6" and confirm(
                     "Rescan every published episode? Public audio will not change."):
                 self.podcast_command("review", "audit-published", "--force")
                 pause()
@@ -623,12 +645,13 @@ def selftest() -> int:
             "CREATE TABLE episodes(pageid INTEGER,episode_title TEXT,"
             "commons_title TEXT,duration_s REAL,article_url TEXT,desc_url TEXT,"
             "content_flags_json TEXT,content_evidence_json TEXT,reviewed_at TEXT,"
-            "status TEXT,published_at TEXT,content_audit TEXT);"
+            "status TEXT,published_at TEXT,content_audit TEXT,"
+            "association_audit TEXT);"
             "INSERT INTO episodes VALUES(1,'Held','File:Held.ogg',90,NULL,NULL,"
-            "'[\"Title term: sex\"]',NULL,'2026-01-01','review',NULL,'');"
+            "'[\"Title term: sex\"]',NULL,'2026-01-01','review',NULL,'','');"
             "INSERT INTO episodes VALUES(2,'Live','File:Live.ogg',60,NULL,NULL,"
             "'[\"Recorded article text: sex (1x)\"]',NULL,NULL,'published',"
-            "'2026-01-02','needs-review');")
+            "'2026-01-02','needs-review','needs-review');")
         db.execute(
             "UPDATE episodes SET content_evidence_json=? WHERE pageid=2",
             (json.dumps([{"source": "Recorded article text", "term": "sex",
@@ -642,7 +665,8 @@ def selftest() -> int:
         published = published_audit_findings(paths["catalog"])
         check("configuration paths", paths["web"] == web)
         check("catalog summary", summary["counts"] == {
-            "published": 1, "review": 1} and summary["audit_findings"] == 1)
+            "published": 1, "review": 1} and summary["audit_findings"] == 1
+            and summary["association_findings"] == 1)
         check("review queue", len(reviews) == 1 and reviews[0]["pageid"] == 1)
         check("published findings", len(published) == 1
               and published[0]["pageid"] == 2)

@@ -16,10 +16,10 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
     select    all genuinely-new uploads immediately; one daily archive batch
               spends a persistent runtime balance averaging the configured
               number of minutes per accounting-timezone day
-    enrich    imageinfo (url/sha1/license/reader/first-upload) + globalusage or
-              a verified filename fallback -> article; enwiki extract + quality;
-              the article revision
-              current when the recording was first uploaded; that revision's
+    enrich    imageinfo (url/sha1/license/reader) + explicit Commons article
+              metadata, globalusage, unambiguous Wikidata P989, or a verified
+              filename fallback -> article; exact oldid/date when supplied,
+              otherwise the best upload-time revision proxy; that revision's
               images (Commons-hosted only), resized and self-hosted
     fetch     download original from upload.wikimedia.org, verify SHA-1
     transcode ffmpeg -> normalized mono MP3; ID3 chapters with images (mutagen)
@@ -50,7 +50,7 @@ Security notes (CSS):
   * CWE-78: every subprocess call uses argument lists, never shell=True.
   * CWE-22: local names are `<pageid>-<slug>` where slug is [a-z0-9-] only.
   * CWE-918: media downloads are refused unless the host is
-    upload.wikimedia.org; APIs pinned to commons/en.wikipedia.org.
+    upload.wikimedia.org; APIs are pinned to Commons, enwiki, and WDQS.
   * CWE-79/91: RSS/JSON built by construction (ElementTree, json.dumps);
     HTML escapes every interpolated value; site JS renders user content with
     textContent, never innerHTML.
@@ -91,7 +91,7 @@ from email.utils import format_datetime
 from html.parser import HTMLParser
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -107,10 +107,11 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
-ALLOWED_API_HOSTS = {"commons.wikimedia.org", "en.wikipedia.org"}
+ALLOWED_API_HOSTS = {
+    "commons.wikimedia.org", "en.wikipedia.org", "query.wikidata.org"}
 ALLOWED_DOWNLOAD_HOSTS = {"upload.wikimedia.org"}
 
 ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
@@ -173,6 +174,12 @@ DEFAULT_CONTENT_SOFT_TEXT_TERMS = (
     "suicide", "torture",
 )
 FLAG_NO_ARTICLE = "No verified English Wikipedia article link"
+FLAG_ARTICLE_ASSOCIATION = "Article-link evidence needs review"
+
+ASSOCIATION_CLEAN = "clean"
+ASSOCIATION_NEEDS_REVIEW = "needs-review"
+ASSOCIATION_UNVERIFIED = "unverified"
+ASSOCIATION_APPROVED = "approved"
 
 # Wikipedia content-assessment scale, best first. FL is the featured-list
 # analogue of FA; A sits between FA and GA per WP:ASSESS.
@@ -816,6 +823,9 @@ class Config:
         self.contact = get("source", "contact", req=True)
         self.commons_api = get("source", "commons_api", "https://commons.wikimedia.org/w/api.php")
         self.enwiki_api = get("source", "enwiki_api", "https://en.wikipedia.org/w/api.php")
+        self.wikidata_sparql = get(
+            "source", "wikidata_sparql",
+            "https://query.wikidata.org/sparql")
 
         # [pipeline]
         self.target_minutes_per_day = getint(
@@ -1005,9 +1015,17 @@ CREATE TABLE IF NOT EXISTS episodes (
     uploader        TEXT, artist TEXT,
     license_name    TEXT, license_url TEXT,
     article_title   TEXT, article_url TEXT, summary TEXT,
+    recorded_article_title TEXT,          -- title named by source metadata
+    article_source  TEXT NOT NULL DEFAULT '',
+    article_evidence_json TEXT,
+    association_audit TEXT NOT NULL DEFAULT '',
     article_class   TEXT,                   -- current assessment (FA/GA/B/...)
     rev_id          INTEGER,                -- article revision when recorded
     rev_ts          TEXT, rev_url TEXT,
+    rev_source      TEXT NOT NULL DEFAULT '',
+    recorded_date   TEXT,                   -- YYYY, YYYY-MM, or YYYY-MM-DD
+    recorded_date_precision INTEGER,        -- Wikibase 9/10/11
+    recorded_date_source TEXT NOT NULL DEFAULT '',
     images_json     TEXT,                   -- [{file,page,img,cap}, ...]
     has_art         INTEGER NOT NULL DEFAULT 0,
     episode_title   TEXT,
@@ -1076,7 +1094,15 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
                        ("content_scan_rev_id", "INTEGER"),
                        ("content_scanned_at", "TEXT"),
                        ("content_audit", "TEXT NOT NULL DEFAULT ''"),
-                       ("reviewed_at", "TEXT")):
+                       ("reviewed_at", "TEXT"),
+                       ("recorded_article_title", "TEXT"),
+                       ("article_source", "TEXT NOT NULL DEFAULT ''"),
+                       ("article_evidence_json", "TEXT"),
+                       ("association_audit", "TEXT NOT NULL DEFAULT ''"),
+                       ("rev_source", "TEXT NOT NULL DEFAULT ''"),
+                       ("recorded_date", "TEXT"),
+                       ("recorded_date_precision", "INTEGER"),
+                       ("recorded_date_source", "TEXT NOT NULL DEFAULT ''")):
         if name not in columns:
             conn.execute("ALTER TABLE episodes ADD COLUMN %s %s" % (name, decl))
     normalize_stored_episode_titles(conn)
@@ -1280,6 +1306,42 @@ def api_get(session: requests.Session, endpoint: str, params: Dict[str, Any],
     raise EpisodeError("API retries exhausted (%s): %s" % (last, endpoint))
 
 
+def sparql_get(session: requests.Session, endpoint: str, query: str,
+               max_tries: int = 4) -> Dict[str, Any]:
+    """Run a read-only Wikidata query without MediaWiki API parameters."""
+    host = urlparse(endpoint).hostname or ""
+    require(host == "query.wikidata.org",
+            "SPARQL host not allowlisted: " + host)
+    last = "no attempts made"
+    for attempt in range(1, max_tries + 1):
+        try:
+            response = session.get(
+                endpoint, params={"query": query, "format": "json"},
+                timeout=(10, 120))
+        except requests.RequestException as exc:
+            last = "network error: %s" % exc
+            time.sleep(2 * attempt)
+            continue
+        if response.status_code in (429, 502, 503, 504):
+            wait = int(response.headers.get(
+                "Retry-After", 3 * attempt) or 3 * attempt)
+            last = "HTTP %d" % response.status_code
+            time.sleep(min(wait, 60))
+            continue
+        if response.status_code != 200:
+            raise EpisodeError(
+                "SPARQL HTTP %d from %s" %
+                (response.status_code, endpoint))
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise EpisodeError("invalid SPARQL JSON: %s" % exc)
+        time.sleep(0.3)
+        return data
+    raise EpisodeError(
+        "SPARQL retries exhausted (%s): %s" % (last, endpoint))
+
+
 # --------------------------------------------------------------------------
 # Stage 1: scan
 # --------------------------------------------------------------------------
@@ -1448,6 +1510,37 @@ def choose_revision(cfg: Config, session: requests.Session, article: str,
         if revs:
             return int(revs[0]["revid"]), revs[0].get("timestamp")
     return None, None
+
+
+def exact_revision_timestamp(
+        cfg: Config, session: requests.Session, rev_id: int
+        ) -> Optional[str]:
+    """Look up the timestamp for an explicit Commons oldid."""
+    try:
+        data = api_get(session, cfg.enwiki_api, {
+            "action": "query", "revids": str(rev_id),
+            "prop": "revisions", "rvprop": "ids|timestamp"})
+    except EpisodeError as exc:
+        log.warning("exact revision lookup failed for oldid=%d: %s", rev_id, exc)
+        return None
+    pages = data.get("query", {}).get("pages", [])
+    if pages and not pages[0].get("missing"):
+        revisions = pages[0].get("revisions") or []
+        if revisions and int(revisions[0].get("revid") or 0) == int(rev_id):
+            return revisions[0].get("timestamp")
+    return None
+
+
+def revision_cutoff(recorded_date: Optional[str],
+                    precision: Optional[int], fallback: str) -> str:
+    """A day-precision recording date is safe for revision selection.
+
+    Month/year-only Wikidata dates improve display but are too imprecise to
+    claim an exact historical revision, so retain the upload-time proxy.
+    """
+    if recorded_date and int(precision or 0) == 11:
+        return recorded_date[:10] + "T23:59:59Z"
+    return fallback
 
 
 def fetch_rendered(cfg: Config, session: requests.Session, article: str,
@@ -1642,28 +1735,144 @@ def commons_thumb_map(cfg: Config, session: requests.Session,
     return result
 
 
-def resolve_article(cfg: Config, session: requests.Session,
-                    commons_page: Dict[str, Any],
-                    commons_title: str) -> Tuple[Optional[str], Optional[str]]:
-    """Find the English article for a spoken recording.
+_NON_ARTICLE_NAMESPACES = {
+    "book", "category", "draft", "education program", "file", "help",
+    "media", "mediawiki", "module", "portal", "special", "talk",
+    "template", "timedtext", "topic", "user", "wikipedia"}
 
-    Commons globalusage is authoritative when present. Brand-new recordings
-    may not be embedded in their article yet, so verify the filename-derived
-    title against enwiki rather than publishing without article metadata.
-    """
-    for use in (commons_page.get("globalusage") or []):
-        if use.get("wiki") == "en.wikipedia.org":
-            title = (use.get("title") or "").replace("_", " ").strip()
-            if title:
-                return title, use.get("url")
 
-    candidate = fallback_title(commons_title)
+def article_key(title: str) -> str:
+    return re.sub(
+        r"\s+", " ", (title or "").replace("_", " ")).strip().casefold()
+
+
+def enwiki_article_url(title: str) -> str:
+    return "https://en.wikipedia.org/wiki/" + quote(
+        title.replace(" ", "_"))
+
+
+def enwiki_link_details(url: str
+                        ) -> Tuple[Optional[str], Optional[int]]:
+    """Extract a main-namespace title and optional oldid from an enwiki URL."""
+    parsed = urlparse(html.unescape(url or ""))
+    if (parsed.hostname or "").casefold() != "en.wikipedia.org":
+        return None, None
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    title = ""
+    if parsed.path.startswith("/wiki/"):
+        title = unquote(parsed.path[len("/wiki/"):])
+    elif parsed.path == "/w/index.php":
+        title = unquote((query.get("title") or [""])[0])
+    title = normalize_episode_title(title)
+    if ":" in title:
+        namespace = title.split(":", 1)[0].strip().casefold()
+        if namespace in _NON_ARTICLE_NAMESPACES:
+            title = ""
+    oldid: Optional[int] = None
+    raw_oldid = (query.get("oldid") or [""])[0]
+    if raw_oldid.isdigit() and int(raw_oldid) > 0:
+        oldid = int(raw_oldid)
+    return title or None, oldid
+
+
+class CommonsRecordingMetadataParser(HTMLParser):
+    """Collect enwiki links and machine-readable dates from a file description."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: List[str] = []
+        self.dates: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        values = {key: value or "" for key, value in attrs}
+        if tag == "a" and values.get("href"):
+            self.links.append(values["href"])
+        elif tag == "time" and values.get("datetime"):
+            self.dates.append(values["datetime"])
+
+
+def normalize_recording_date(value: str
+                             ) -> Tuple[Optional[str], Optional[int]]:
+    """Return an ISO-shaped date plus Wikibase-compatible precision."""
+    plain = strip_html(value or "", max_len=200)
+    plain = re.sub(r"\s*\([^)]*\)\s*$", "", plain).strip()
+    day = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", plain)
+    if day:
+        try:
+            date.fromisoformat(day.group(1))
+            return day.group(1), 11
+        except ValueError:
+            pass
+    month = re.search(r"\b(\d{4}-\d{2})\b", plain)
+    if month:
+        try:
+            datetime.strptime(month.group(1), "%Y-%m")
+            return month.group(1), 10
+        except ValueError:
+            pass
+    for fmt in ("%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(plain, fmt).strftime("%Y-%m-%d"), 11
+        except ValueError:
+            pass
+    year = re.search(r"\b((?:19|20)\d{2})\b", plain)
+    if year:
+        return year.group(1), 9
+    return None, None
+
+
+def parse_commons_recording_metadata(
+        description_html: str, date_text: str = "") -> Dict[str, Any]:
+    """Extract the source article, exact revision, and recording date."""
+    parser = CommonsRecordingMetadataParser()
+    try:
+        parser.feed(description_html or "")
+    except Exception as exc:  # noqa: BLE001 - malformed Commons HTML is non-fatal
+        log.warning("Commons recording metadata parsing aborted: %s", exc)
+    links = []
+    for href in parser.links:
+        title, oldid = enwiki_link_details(href)
+        if title or oldid:
+            links.append({"title": title, "rev_id": oldid})
+    revision_links = [item for item in links if item["rev_id"]]
+    revision_titles = {
+        article_key(item["title"]): item["title"] for item in revision_links
+        if item["title"]}
+    all_titles = {
+        article_key(item["title"]): item["title"] for item in links
+        if item["title"]}
+    selected_titles = revision_titles or all_titles
+    title = (next(iter(selected_titles.values()))
+             if len(selected_titles) == 1 else None)
+    revision_ids = {int(item["rev_id"]) for item in revision_links}
+    rev_id = next(iter(revision_ids)) if len(revision_ids) == 1 else None
+
+    recorded_date, precision = normalize_recording_date(date_text)
+    if not recorded_date:
+        for candidate in parser.dates:
+            recorded_date, precision = normalize_recording_date(candidate)
+            if recorded_date:
+                break
+    return {
+        "article": title, "rev_id": rev_id,
+        "recorded_date": recorded_date, "date_precision": precision,
+        "article_ambiguous": len(selected_titles) > 1,
+        "revision_ambiguous": len(revision_ids) > 1,
+        "articles": sorted(all_titles.values(), key=str.casefold),
+    }
+
+
+def verify_enwiki_article(
+        cfg: Config, session: requests.Session, candidate: str
+        ) -> Tuple[Optional[str], Optional[str]]:
+    if not candidate:
+        return None, None
     try:
         data = api_get(session, cfg.enwiki_api, {
             "action": "query", "titles": candidate, "redirects": "1",
             "prop": "info", "inprop": "url"})
     except EpisodeError as exc:
-        log.warning("article fallback lookup failed for %s: %s", candidate, exc)
+        log.warning("article lookup failed for %s: %s", candidate, exc)
         return None, None
     pages = data.get("query", {}).get("pages", [])
     if not pages or pages[0].get("missing") or int(pages[0].get("ns", 0)) != 0:
@@ -1671,10 +1880,280 @@ def resolve_article(cfg: Config, session: requests.Session,
     title = pages[0].get("title")
     if not title:
         return None, None
-    url = pages[0].get("fullurl") or (
-        "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")))
-    log.info("inferred article %s from recording filename %s", title, commons_title)
-    return title, url
+    return title, pages[0].get("fullurl") or enwiki_article_url(title)
+
+
+def wikidata_audio_candidates(
+        cfg: Config, session: requests.Session, commons_title: str
+        ) -> Optional[List[Dict[str, Any]]]:
+    """Return exact P989 English-language mappings for one Commons file."""
+    filename = re.sub(
+        r"^File:", "", commons_title or "", flags=re.IGNORECASE)
+    audio_uri = (
+        "http://commons.wikimedia.org/wiki/Special:FilePath/" +
+        quote(filename, safe=""))
+    query = """
+SELECT ?item ?article ?recordingDate ?datePrecision WHERE {
+  VALUES ?audio { <%s> }
+  ?item p:P989 ?statement.
+  ?statement ps:P989 ?audio;
+             pq:P407 wd:Q1860.
+  OPTIONAL {
+    ?article schema:about ?item;
+             schema:isPartOf <https://en.wikipedia.org/>.
+  }
+  OPTIONAL {
+    ?statement pqv:P10135 ?dateNode.
+    ?dateNode wikibase:timeValue ?recordingDate;
+              wikibase:timePrecision ?datePrecision.
+  }
+}
+""" % audio_uri
+    try:
+        data = sparql_get(session, cfg.wikidata_sparql, query)
+    except EpisodeError as exc:
+        log.warning("Wikidata lookup failed for %s: %s", commons_title, exc)
+        return None
+    candidates: List[Dict[str, Any]] = []
+    seen = set()
+    for binding in data.get("results", {}).get("bindings", []):
+        qid = binding.get("item", {}).get("value", "").rsplit("/", 1)[-1]
+        article_uri = binding.get("article", {}).get("value", "")
+        title, _ = enwiki_link_details(article_uri)
+        try:
+            precision = int(
+                binding.get("datePrecision", {}).get("value", "0") or 0)
+        except ValueError:
+            precision = 0
+        raw_date = binding.get("recordingDate", {}).get("value", "")
+        normalized, inferred_precision = normalize_recording_date(raw_date)
+        precision = precision or int(inferred_precision or 0)
+        if normalized and precision == 9:
+            normalized = normalized[:4]
+        elif normalized and precision == 10:
+            normalized = normalized[:7]
+        key = (qid, article_key(title or ""), normalized or "", precision)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append({
+            "item": qid, "article": title,
+            "recorded_date": normalized, "date_precision": precision})
+    return candidates
+
+
+def _commons_audio_name(uri: str) -> str:
+    path = unquote(urlparse(uri or "").path)
+    marker = "/Special:FilePath/"
+    return path.split(marker, 1)[1] if marker in path else path.rsplit("/", 1)[-1]
+
+
+def wikidata_audio_catalog(
+        cfg: Config, session: requests.Session
+        ) -> Dict[str, List[Dict[str, Any]]]:
+    """Fetch the English spoken-audio statements once for a catalog audit."""
+    query = """
+SELECT ?item ?audio ?article ?recordingDate ?datePrecision WHERE {
+  ?item p:P989 ?statement.
+  ?statement ps:P989 ?audio;
+             pq:P407 wd:Q1860.
+  OPTIONAL {
+    ?article schema:about ?item;
+             schema:isPartOf <https://en.wikipedia.org/>.
+  }
+  OPTIONAL {
+    ?statement pqv:P10135 ?dateNode.
+    ?dateNode wikibase:timeValue ?recordingDate;
+              wikibase:timePrecision ?datePrecision.
+  }
+}
+"""
+    data = sparql_get(session, cfg.wikidata_sparql, query)
+    catalog: Dict[str, List[Dict[str, Any]]] = {}
+    for binding in data.get("results", {}).get("bindings", []):
+        filename = _commons_audio_name(
+            binding.get("audio", {}).get("value", ""))
+        if not filename:
+            continue
+        title, _ = enwiki_link_details(
+            binding.get("article", {}).get("value", ""))
+        try:
+            precision = int(
+                binding.get("datePrecision", {}).get("value", "0") or 0)
+        except ValueError:
+            precision = 0
+        normalized, inferred_precision = normalize_recording_date(
+            binding.get("recordingDate", {}).get("value", ""))
+        precision = precision or int(inferred_precision or 0)
+        if normalized and precision == 9:
+            normalized = normalized[:4]
+        elif normalized and precision == 10:
+            normalized = normalized[:7]
+        item = {
+            "item": binding.get(
+                "item", {}).get("value", "").rsplit("/", 1)[-1],
+            "article": title, "recorded_date": normalized,
+            "date_precision": precision}
+        key = article_key(filename)
+        if item not in catalog.setdefault(key, []):
+            catalog[key].append(item)
+    return catalog
+
+
+def _unique_titles(values: Iterable[Optional[str]]) -> List[str]:
+    result: Dict[str, str] = {}
+    for value in values:
+        title = normalize_episode_title(value or "")
+        if title:
+            result.setdefault(article_key(title), title)
+    return sorted(result.values(), key=str.casefold)
+
+
+def resolve_article_evidence(
+        cfg: Config, session: requests.Session,
+        commons_page: Dict[str, Any], commons_title: str,
+        description_html: str = "", date_text: str = "",
+        wikidata: Optional[List[Dict[str, Any]]] = None
+        ) -> Dict[str, Any]:
+    """Resolve article identity from explicit, linked, filename, and WD data."""
+    commons = parse_commons_recording_metadata(
+        description_html, date_text)
+    explicit_title, explicit_url = verify_enwiki_article(
+        cfg, session, commons["article"] or "")
+
+    usage_pairs = []
+    for use in (commons_page.get("globalusage") or []):
+        if use.get("wiki") == "en.wikipedia.org":
+            title = normalize_episode_title(use.get("title") or "")
+            if title:
+                usage_pairs.append((
+                    title, use.get("url") or enwiki_article_url(title)))
+    usage_titles = _unique_titles(title for title, _ in usage_pairs)
+
+    wd_candidates = (
+        wikidata_audio_candidates(cfg, session, commons_title)
+        if wikidata is None else wikidata)
+    wd_available = wd_candidates is not None
+    wd_candidates = wd_candidates or []
+    wd_items = {item.get("item") for item in wd_candidates if item.get("item")}
+    wd_titles = _unique_titles(item.get("article") for item in wd_candidates)
+    wd_unambiguous = len(wd_items) == 1 and len(wd_titles) == 1
+    wd_title = wd_titles[0] if wd_unambiguous else None
+    filename_title: Optional[str] = None
+    filename_url: Optional[str] = None
+    usage_disagrees_with_wd = bool(
+        wd_title and usage_titles and any(
+            article_key(title) != article_key(wd_title)
+            for title in usage_titles))
+    if (not explicit_title
+            and (len(usage_titles) != 1 or usage_disagrees_with_wd)):
+        filename_title, filename_url = verify_enwiki_article(
+            cfg, session, fallback_title(commons_title))
+
+    selected_title: Optional[str] = None
+    selected_url: Optional[str] = None
+    source = ""
+    if explicit_title:
+        selected_title, selected_url = explicit_title, explicit_url
+        source = "commons-description"
+    elif len(usage_titles) == 1:
+        selected_title = usage_titles[0]
+        selected_url = next(
+            (url for title, url in usage_pairs
+             if article_key(title) == article_key(selected_title)),
+            enwiki_article_url(selected_title))
+        source = "commons-globalusage"
+        if (wd_title and filename_title
+                and article_key(wd_title) == article_key(filename_title)
+                and article_key(wd_title) != article_key(selected_title)):
+            selected_title, selected_url = (
+                wd_title, enwiki_article_url(wd_title))
+            source = "wikidata+filename"
+    elif wd_title:
+        selected_title, selected_url = wd_title, enwiki_article_url(wd_title)
+        source = "wikidata"
+    elif filename_title:
+        selected_title, selected_url = filename_title, filename_url
+        source = "filename"
+
+    issues: List[str] = []
+    if commons["article_ambiguous"]:
+        issues.append("Commons description names multiple articles: " +
+                      ", ".join(commons["articles"]))
+    if commons["revision_ambiguous"]:
+        issues.append("Commons description names multiple recorded revisions")
+    if len(usage_titles) > 1:
+        issues.append("Commons globalusage names multiple articles: " +
+                      ", ".join(usage_titles))
+    if len(wd_items) > 1 or len(wd_titles) > 1:
+        issues.append("Wikidata maps this audio to multiple items or articles")
+    if explicit_title and usage_titles and any(
+            article_key(title) != article_key(explicit_title)
+            for title in usage_titles):
+        issues.append(
+            "Commons description article %s disagrees with globalusage %s" %
+            (explicit_title, ", ".join(usage_titles)))
+    if wd_title and usage_titles and any(
+            article_key(title) != article_key(wd_title)
+            for title in usage_titles):
+        issues.append(
+            "Wikidata article %s disagrees with globalusage %s" %
+            (wd_title, ", ".join(usage_titles)))
+    if (wd_title and explicit_title
+            and article_key(wd_title) != article_key(explicit_title)):
+        issues.append(
+            "Wikidata article %s disagrees with Commons description %s" %
+            (wd_title, explicit_title))
+    if (wd_title and not explicit_title and not usage_titles
+            and filename_title
+            and article_key(wd_title) != article_key(filename_title)):
+        issues.append(
+            "Wikidata article %s disagrees with filename-derived %s" %
+            (wd_title, filename_title))
+
+    recorded_date = commons["recorded_date"]
+    date_precision = commons["date_precision"]
+    date_source = "commons-description" if recorded_date else ""
+    wd_dates = {
+        (item.get("recorded_date"), int(item.get("date_precision") or 0))
+        for item in wd_candidates if item.get("recorded_date")}
+    if not recorded_date and len(wd_items) == 1 and len(wd_dates) == 1:
+        recorded_date, date_precision = next(iter(wd_dates))
+        date_source = "wikidata"
+
+    audit = (ASSOCIATION_NEEDS_REVIEW if issues else
+             ASSOCIATION_CLEAN if selected_title else ASSOCIATION_UNVERIFIED)
+    evidence = {
+        "selected": {"title": selected_title, "source": source},
+        "commons_description": {
+            "article": commons["article"], "rev_id": commons["rev_id"],
+            "recorded_date": commons["recorded_date"],
+            "articles": commons["articles"]},
+        "globalusage": usage_titles,
+        "filename": filename_title,
+        "wikidata": wd_candidates,
+        "wikidata_available": wd_available,
+        "issues": issues,
+    }
+    return {
+        "article": selected_title, "url": selected_url,
+        "recorded_article": commons["article"],
+        "rev_id": commons["rev_id"],
+        "recorded_date": recorded_date,
+        "date_precision": date_precision,
+        "date_source": date_source,
+        "source": source, "audit": audit,
+        "evidence": evidence, "issues": issues,
+    }
+
+
+def resolve_article(cfg: Config, session: requests.Session,
+                    commons_page: Dict[str, Any],
+                    commons_title: str) -> Tuple[Optional[str], Optional[str]]:
+    """Compatibility wrapper for callers that need only current article data."""
+    result = resolve_article_evidence(
+        cfg, session, commons_page, commons_title, wikidata=[])
+    return result["article"], result["url"]
 
 
 def download_small(cfg: Config, session: requests.Session, url: str,
@@ -1782,7 +2261,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         "prop": "imageinfo|globalusage|categories",
         "iiprop": "url|size|sha1|mime|timestamp|user|extmetadata",
         "iiextmetadatafilter":
-            "Artist|LicenseShortName|LicenseUrl|UsageTerms|ImageDescription",
+            "Artist|LicenseShortName|LicenseUrl|UsageTerms|ImageDescription|"
+            "DateTimeOriginal",
         "iilimit": "500",  # all versions: the oldest is the recording date
         "guprop": "url|namespace", "gunamespace": "0", "gulimit": "500",
         "clshow": "!hidden", "cllimit": "max",
@@ -1809,8 +2289,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     license_name = strip_html(ext.get("LicenseShortName", "")) or \
         strip_html(ext.get("UsageTerms", "")) or "see file page for license"
     license_url = ext.get("LicenseUrl", "").strip()
-    commons_description = strip_html(
-        ext.get("ImageDescription", ""), max_len=5000)
+    raw_description = ext.get("ImageDescription", "")
+    commons_description = strip_html(raw_description, max_len=5000)
     commons_categories = sorted({
         cat.get("title", "") for cat in page.get("categories", [])
         if cat.get("title")}, key=str.casefold)
@@ -1818,21 +2298,26 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     row = conn.execute("SELECT commons_title FROM episodes WHERE pageid=?",
                        (pageid,)).fetchone()
     require(row is not None, "enrich() called for unknown pageid %d" % pageid)
-    article_title, article_url = resolve_article(
-        cfg, session, page, row["commons_title"])
+    resolution = resolve_article_evidence(
+        cfg, session, page, row["commons_title"],
+        description_html=raw_description,
+        date_text=ext.get("DateTimeOriginal", ""))
+    article_title, article_url = resolution["article"], resolution["url"]
     resolved_article = article_title
     article_title, series_corrected = canonical_multipart_article(
         conn, pageid, article_title, row["commons_title"])
     if series_corrected and article_title:
-        article_url = (
-            "https://en.wikipedia.org/wiki/" +
-            quote(article_title.replace(" ", "_")))
+        article_url = enwiki_article_url(article_title)
+        resolution["source"] = "multipart"
+        resolution["evidence"]["selected"] = {
+            "title": article_title, "source": "multipart"}
         log.info("multipart article corrected %s: %s -> %s",
                  row["commons_title"], resolved_article or "unresolved",
                  article_title)
 
     summary, article_class = "", ""
     rev_id, rev_ts, rev_url = None, None, None
+    rev_source = ""
     if article_title:
         try:
             wdata = api_get(session, cfg.enwiki_api, {
@@ -1845,7 +2330,17 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
                 article_class = best_class(wpages[0].get("pageassessments"))
         except EpisodeError as exc:
             log.warning("enwiki enrichment failed for %s: %s", article_title, exc)
-        rev_id, rev_ts = choose_revision(cfg, session, article_title, first_ts)
+        if resolution["rev_id"]:
+            rev_id = int(resolution["rev_id"])
+            rev_ts = exact_revision_timestamp(cfg, session, rev_id)
+            rev_source = "commons-description"
+        else:
+            cutoff = revision_cutoff(
+                resolution["recorded_date"], resolution["date_precision"],
+                first_ts)
+            rev_id, rev_ts = choose_revision(
+                cfg, session, article_title, cutoff)
+            rev_source = "recording-date" if cutoff != first_ts else "upload-time"
         if rev_id:
             rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
 
@@ -1857,15 +2352,23 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
             "UPDATE episodes SET file_url=?, desc_url=?, sha1=?, byte_size=?, mime=?,"
             " upload_ts=?, first_upload_ts=?, uploader=?, artist=?,"
             " license_name=?, license_url=?, article_title=?, article_url=?,"
-            " summary=?, article_class=?, rev_id=?, rev_ts=?, rev_url=?,"
+            " recorded_article_title=?,article_source=?,article_evidence_json=?,"
+            " association_audit=?,summary=?, article_class=?,"
+            " rev_id=?, rev_ts=?, rev_url=?,rev_source=?,"
+            " recorded_date=?,recorded_date_precision=?,recorded_date_source=?,"
             " episode_title=?,commons_categories_json=?,commons_description=?,"
             " updated_at=?"
             " WHERE pageid=?",
             (file_url, ii.get("descriptionurl", ""), (ii.get("sha1") or "").lower(),
              int(ii.get("size") or 0), ii.get("mime", ""), ii.get("timestamp", ""),
              first_ts, ii.get("user", ""), artist, license_name, license_url,
-             article_title, article_url, summary, article_class,
-             rev_id, rev_ts, rev_url, episode_title,
+             article_title, article_url, resolution["recorded_article"],
+             resolution["source"],
+             json.dumps(resolution["evidence"], ensure_ascii=False),
+             resolution["audit"], summary, article_class,
+             rev_id, rev_ts, rev_url, rev_source,
+             resolution["recorded_date"], resolution["date_precision"],
+             resolution["date_source"], episode_title,
              json.dumps(commons_categories, ensure_ascii=False)
              if commons_categories else None,
              commons_description or None, iso(utcnow()), pageid))
@@ -1892,7 +2395,7 @@ def refresh_article_association_for_publish(
             "guprop": "url|namespace", "gunamespace": "0", "gulimit": "500",
             "clshow": "!hidden", "cllimit": "max",
             "iiprop": "extmetadata", "iilimit": "1",
-            "iiextmetadatafilter": "ImageDescription"})
+            "iiextmetadatafilter": "ImageDescription|DateTimeOriginal"})
     except EpisodeError as exc:
         log.warning("article association recheck failed for %s: %s",
                     row["commons_title"], exc)
@@ -1906,27 +2409,44 @@ def refresh_article_association_for_publish(
         if cat.get("title")}, key=str.casefold)
     infos = page.get("imageinfo") or []
     ext = ((infos[0].get("extmetadata") or {}) if infos else {})
-    commons_description = strip_html(
-        (ext.get("ImageDescription") or {}).get("value", ""), max_len=5000)
-    article, article_url = resolve_article(
-        cfg, session, page, row["commons_title"])
+    raw_description = (
+        (ext.get("ImageDescription") or {}).get("value", ""))
+    commons_description = strip_html(raw_description, max_len=5000)
+    resolution = resolve_article_evidence(
+        cfg, session, page, row["commons_title"],
+        description_html=raw_description,
+        date_text=(ext.get("DateTimeOriginal") or {}).get("value", ""))
+    article, current_article_url = (
+        resolution["article"], resolution["url"])
     resolved_article = article
     article, series_corrected = canonical_multipart_article(
         conn, pageid, article, row["commons_title"])
     if series_corrected and article:
-        article_url = (
-            "https://en.wikipedia.org/wiki/" +
-            quote(article.replace(" ", "_")))
+        current_article_url = enwiki_article_url(article)
+        resolution["source"] = "multipart"
+        resolution["evidence"]["selected"] = {
+            "title": article, "source": "multipart"}
         log.info("multipart article corrected %s: %s -> %s",
                  row["commons_title"], resolved_article or "unresolved", article)
+    preserve_association_approval(row, resolution)
     if not article:
         with conn:
             conn.execute(
                 "UPDATE episodes SET commons_categories_json=?,"
-                " commons_description=? WHERE pageid=?",
+                " commons_description=?,recorded_article_title=?,"
+                " article_source=?,article_evidence_json=?,association_audit=?,"
+                " recorded_date=COALESCE(?,recorded_date),"
+                " recorded_date_precision=COALESCE(?,recorded_date_precision),"
+                " recorded_date_source=CASE WHEN ? IS NOT NULL THEN ?"
+                " ELSE recorded_date_source END,updated_at=? WHERE pageid=?",
                 (json.dumps(commons_categories, ensure_ascii=False)
                  if commons_categories else None,
-                 commons_description or None, pageid))
+                 commons_description or None,
+                 resolution["recorded_article"], resolution["source"],
+                 json.dumps(resolution["evidence"], ensure_ascii=False),
+                 resolution["audit"], resolution["recorded_date"],
+                 resolution["date_precision"], resolution["recorded_date"],
+                 resolution["date_source"], iso(utcnow()), pageid))
         result = conn.execute(
             "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
         ensure(result is not None, "Commons metadata persisted for %d" % pageid)
@@ -1934,29 +2454,64 @@ def refresh_article_association_for_publish(
 
     old_article = (row["article_title"] or "").replace("_", " ").strip()
     rev_id, rev_ts, rev_url = row["rev_id"], row["rev_ts"], row["rev_url"]
-    if not rev_id or article != old_article:
+    rev_source = row["rev_source"] or ""
+    if resolution["rev_id"]:
+        exact_rev = int(resolution["rev_id"])
+        rev_ts = (rev_ts if int(rev_id or 0) == exact_rev
+                  else exact_revision_timestamp(cfg, session, exact_rev))
+        rev_id = exact_rev
+        rev_source = "commons-description"
+        rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
+    elif not rev_id or (article != old_article
+                        and rev_source != "commons-description"):
+        fallback_ts = (
+            row["first_upload_ts"] or row["upload_ts"]
+            or row["cm_timestamp"] or "")
+        cutoff = revision_cutoff(
+            resolution["recorded_date"], resolution["date_precision"],
+            fallback_ts)
         rev_id, rev_ts = choose_revision(
-            cfg, session, article,
-            row["first_upload_ts"] or row["upload_ts"] or row["cm_timestamp"] or "")
+            cfg, session, article, cutoff)
+        rev_source = (
+            "recording-date" if cutoff != fallback_ts else "upload-time")
         rev_url = ("https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
                    if rev_id else None)
-    article_url = article_url or (
-        "https://en.wikipedia.org/wiki/" + quote(article.replace(" ", "_")))
+    current_article_url = (
+        current_article_url or enwiki_article_url(article))
     episode_title = row["episode_title"]
     fallback_episode_title = normalize_episode_title(
         fallback_title(row["commons_title"]))
     desired_title, is_multipart = episode_title_choice(
         conn, pageid, article, row["commons_title"])
+    inherited_backlink_title = any(
+        article_key(episode_title or "") == article_key(candidate)
+        and article_key(candidate) != article_key(article)
+        for candidate in resolution["evidence"].get("globalusage", []))
     if (not (episode_title or "").strip()
             or normalize_episode_title(episode_title) == fallback_episode_title
+            or (old_article and article_key(episode_title or "")
+                == article_key(old_article))
+            or inherited_backlink_title
             or is_multipart):
         episode_title = desired_title
     with conn:
         conn.execute(
-            "UPDATE episodes SET article_title=?,article_url=?,rev_id=?,rev_ts=?,"
-            " rev_url=?,episode_title=?,commons_categories_json=?,commons_description=?,"
+            "UPDATE episodes SET article_title=?,article_url=?,"
+            " recorded_article_title=?,article_source=?,article_evidence_json=?,"
+            " association_audit=?,rev_id=?,rev_ts=?,rev_url=?,rev_source=?,"
+            " recorded_date=COALESCE(?,recorded_date),"
+            " recorded_date_precision=COALESCE(?,recorded_date_precision),"
+            " recorded_date_source=CASE WHEN ? IS NOT NULL THEN ?"
+            " ELSE recorded_date_source END,episode_title=?,"
+            " commons_categories_json=?,commons_description=?,"
             " updated_at=? WHERE pageid=?",
-            (article, article_url, rev_id, rev_ts, rev_url, episode_title,
+            (article, current_article_url, resolution["recorded_article"],
+             resolution["source"],
+             json.dumps(resolution["evidence"], ensure_ascii=False),
+             resolution["audit"], rev_id, rev_ts, rev_url, rev_source,
+             resolution["recorded_date"], resolution["date_precision"],
+             resolution["recorded_date"], resolution["date_source"],
+             episode_title,
              json.dumps(commons_categories, ensure_ascii=False)
              if commons_categories else None,
              commons_description or None, iso(utcnow()), pageid))
@@ -2008,6 +2563,35 @@ def _json_evidence(value: Any) -> List[Dict[str, Any]]:
         return [item for item in result if isinstance(item, dict)]
     except (TypeError, ValueError):
         return []
+
+
+def _association_issues(row: sqlite3.Row) -> List[str]:
+    try:
+        evidence = json.loads(row["article_evidence_json"] or "{}")
+        return [str(item) for item in evidence.get("issues", [])
+                if str(item).strip()]
+    except (TypeError, ValueError):
+        return []
+
+
+def preserve_association_approval(
+        row: Any, resolution: Dict[str, Any]) -> None:
+    """Keep a human decision only while the selected title/issues are stable."""
+    if (row["association_audit"] != ASSOCIATION_APPROVED
+            or resolution["audit"] != ASSOCIATION_NEEDS_REVIEW):
+        return
+    try:
+        previous = json.loads(row["article_evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        return
+    old_selected = (previous.get("selected") or {}).get("title") or ""
+    new_selected = (
+        resolution["evidence"].get("selected") or {}).get("title") or ""
+    old_issues = sorted(str(item) for item in previous.get("issues", []))
+    new_issues = sorted(str(item) for item in resolution["issues"])
+    if (article_key(old_selected) == article_key(new_selected)
+            and old_issues == new_issues):
+        resolution["audit"] = ASSOCIATION_APPROVED
 
 
 def fetch_article_screen_metadata(
@@ -2277,7 +2861,8 @@ def screen_episode_content(cfg: Config, session: requests.Session,
         return row
     row = refresh_article_association_for_publish(cfg, session, conn, pageid)
     if row["content_review"] in (REVIEW_APPROVED_CLEAN,
-                                  REVIEW_APPROVED_EXPLICIT):
+                                  REVIEW_APPROVED_EXPLICIT) and \
+            row["association_audit"] != ASSOCIATION_NEEDS_REVIEW:
         return row
     if (row["content_review"] == REVIEW_AUTO_CLEAN and not force
             and row["content_scanned_at"]):
@@ -2287,7 +2872,13 @@ def screen_episode_content(cfg: Config, session: requests.Session,
         cfg, session, conn, row, rendered_holder=rendered_holder)
     if rendered_holder is not None:
         rendered_holder["metadata_checked"] = "1"
-    flags = result["flags"]
+    flags = list(result["flags"])
+    if row["association_audit"] == ASSOCIATION_NEEDS_REVIEW:
+        flags.insert(0, FLAG_ARTICLE_ASSOCIATION)
+        for issue in _association_issues(row):
+            result["evidence"].append({
+                "source": "Article association", "term": "conflict",
+                "severity": "review", "count": 1, "detail": issue})
     now = iso(utcnow())
     review = REVIEW_PENDING if flags else REVIEW_AUTO_CLEAN
     status = (ST_REVIEW if flags else
@@ -3060,6 +3651,20 @@ def select_and_publish(cfg: Config, session: requests.Session,
 # --------------------------------------------------------------------------
 
 def recorded_when(row: sqlite3.Row) -> str:
+    recorded = row["recorded_date"] or ""
+    if recorded:
+        try:
+            precision = int(row["recorded_date_precision"] or 0)
+            if precision >= 11 and len(recorded) >= 10:
+                return datetime.strptime(
+                    recorded[:10], "%Y-%m-%d").strftime("%B %-d, %Y")
+            if precision == 10 and len(recorded) >= 7:
+                return datetime.strptime(
+                    recorded[:7], "%Y-%m").strftime("%B %Y")
+            if len(recorded) >= 4:
+                return recorded[:4]
+        except (TypeError, ValueError):
+            pass
     ts = row["first_upload_ts"] or row["upload_ts"] or row["cm_timestamp"] or ""
     if not ts:
         return "an unknown date"
@@ -3833,7 +4438,8 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
             "rd": r["artist"] or "",
             "cls": r["article_class"] or "",
             "dur": int(float(r["duration_s"] or 0)),
-            "rec": (r["first_upload_ts"] or r["upload_ts"] or "")[:10],
+            "rec": (r["recorded_date"] or r["first_upload_ts"]
+                    or r["upload_ts"] or "")[:10],
             "pub": (r["published_at"] or "")[:10],
             "mp3": "audio/" + quote(r["mp3_file"]),
             "url": "episodes/%d/" % r["pageid"],
@@ -4039,6 +4645,137 @@ def _review_flags(row: sqlite3.Row) -> List[str]:
         return []
 
 
+def audit_article_associations(
+        cfg: Config, session: requests.Session,
+        conn: sqlite3.Connection) -> Dict[str, int]:
+    """Compare stored associations to Wikidata without changing any links."""
+    catalog = wikidata_audio_catalog(cfg, session)
+    stats = {
+        "catalog": len(catalog), "overlap": 0, "matches": 0,
+        "mismatches": 0, "missing": 0, "ambiguous": 0}
+    rows = conn.execute(
+        "SELECT * FROM episodes WHERE status<>? ORDER BY pageid",
+        (ST_GONE,)).fetchall()
+    now = iso(utcnow())
+    with conn:
+        for row in rows:
+            filename = re.sub(
+                r"^File:", "", row["commons_title"], flags=re.IGNORECASE)
+            candidates = catalog.get(article_key(filename), [])
+            if not candidates:
+                continue
+            stats["overlap"] += 1
+            wd_items = {
+                item.get("item") for item in candidates if item.get("item")}
+            wd_titles = _unique_titles(
+                item.get("article") for item in candidates)
+            if len(wd_items) > 1 or len(wd_titles) > 1:
+                stats["ambiguous"] += 1
+                continue
+            if len(wd_items) != 1 or len(wd_titles) != 1:
+                continue
+            wd_title = wd_titles[0]
+            stored = normalize_episode_title(row["article_title"] or "")
+            if not stored:
+                stats["missing"] += 1
+                continue
+            if article_key(stored) == article_key(wd_title):
+                stats["matches"] += 1
+                try:
+                    previous = json.loads(
+                        row["article_evidence_json"] or "{}")
+                except (TypeError, ValueError):
+                    previous = {}
+                if (row["association_audit"] == ASSOCIATION_NEEDS_REVIEW
+                        and previous.get("audit_kind") ==
+                        "wikidata-catalog"):
+                    previous["issues"] = []
+                    previous["wikidata"] = candidates
+                    conn.execute(
+                        "UPDATE episodes SET association_audit=?,"
+                        " article_evidence_json=?,updated_at=? WHERE pageid=?",
+                        (ASSOCIATION_CLEAN,
+                         json.dumps(previous, ensure_ascii=False),
+                         now, row["pageid"]))
+                continue
+            stats["mismatches"] += 1
+            issue = (
+                "Stored article %s disagrees with unambiguous Wikidata article %s"
+                % (stored, wd_title))
+            try:
+                evidence = json.loads(
+                    row["article_evidence_json"] or "{}")
+            except (TypeError, ValueError):
+                evidence = {}
+            evidence.update({
+                "audit_kind": "wikidata-catalog",
+                "selected": {
+                    "title": stored,
+                    "source": row["article_source"] or "stored"},
+                "wikidata": candidates,
+                "issues": [issue]})
+            conn.execute(
+                "UPDATE episodes SET association_audit=?,"
+                " article_evidence_json=?,updated_at=? WHERE pageid=?",
+                (ASSOCIATION_NEEDS_REVIEW,
+                 json.dumps(evidence, ensure_ascii=False),
+                 now, row["pageid"]))
+        conn.execute(
+            "INSERT INTO meta(k,v) VALUES('association_audit_last',?)"
+            " ON CONFLICT(k) DO UPDATE SET v=excluded.v", (now,))
+    return stats
+
+
+def print_association_findings(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        "SELECT * FROM episodes WHERE association_audit=?"
+        " ORDER BY CASE status WHEN 'published' THEN 0 WHEN 'review' THEN 1"
+        " ELSE 2 END,published_at,pageid",
+        (ASSOCIATION_NEEDS_REVIEW,)).fetchall()
+    if not rows:
+        print("No article-link disagreements need review.")
+        return 0
+    for row in rows:
+        print("#%d  %s [%s]" % (
+            row["pageid"],
+            row["episode_title"] or fallback_title(row["commons_title"]),
+            row["status"]))
+        for issue in _association_issues(row):
+            print("    " + issue)
+        try:
+            evidence = json.loads(row["article_evidence_json"] or "{}")
+        except (TypeError, ValueError):
+            evidence = {}
+        selected = evidence.get("selected") or {}
+        if selected.get("title"):
+            print("    Selected: %s (%s)" % (
+                selected["title"], selected.get("source") or "unknown source"))
+        if row["desc_url"]:
+            print("    " + row["desc_url"])
+    return len(rows)
+
+
+def cmd_association(cfg: Config, action: str) -> int:
+    cfg.ensure_dirs()
+    lock = acquire_lock(cfg)  # noqa: F841
+    conn = db_connect(cfg)
+    if action == "pending":
+        print_association_findings(conn)
+        return 0
+    if action == "audit":
+        stats = audit_article_associations(
+            cfg, build_session(cfg), conn)
+        print("Article-link audit: %(overlap)d overlapping recordings,"
+              " %(matches)d matches, %(mismatches)d disagreements,"
+              " %(missing)d Wikidata opportunities, %(ambiguous)d ambiguous"
+              " Wikidata mappings." % stats)
+        print("No article links, revisions, publication dates, or audio "
+              "files were changed.")
+        print_association_findings(conn)
+        return 0
+    raise FatalError("unknown association action: " + action)
+
+
 def audit_published_content(cfg: Config, session: requests.Session,
                             conn: sqlite3.Connection,
                             force: bool = False) -> Dict[str, int]:
@@ -4196,8 +4933,12 @@ def cmd_review(cfg: Config, action: str, pageid: int = 0,
         with conn:
             conn.execute(
                 "UPDATE episodes SET status=?,explicit=?,content_review=?,"
+                " association_audit=CASE WHEN association_audit=? THEN ?"
+                " ELSE association_audit END,"
                 " reviewed_at=?,last_error=NULL,updated_at=? WHERE pageid=?",
-                (ST_PREPARED, int(explicit), review, now, now, pageid))
+                (ST_PREPARED, int(explicit), review,
+                 ASSOCIATION_NEEDS_REVIEW, ASSOCIATION_APPROVED,
+                 now, now, pageid))
         print("Approved #%d as %s; it is eligible for the next publication run." %
               (pageid, "explicit" if explicit else "clean"))
         return 0
@@ -4223,7 +4964,8 @@ def cmd_review(cfg: Config, action: str, pageid: int = 0,
                 "UPDATE episodes SET status=?,explicit=0,content_review='',"
                 " content_flags_json=NULL,content_categories_json=NULL,"
                 " content_evidence_json=NULL,content_scan_rev_id=NULL,"
-                " content_scanned_at=NULL,reviewed_at=NULL,updated_at=?"
+                " content_scanned_at=NULL,association_audit='',"
+                " reviewed_at=NULL,updated_at=?"
                 " WHERE pageid=?",
                 (ST_PREPARED, now, pageid))
         result = screen_episode_content(
@@ -4272,6 +5014,11 @@ def cmd_status(cfg: Config) -> int:
         (ST_PUBLISHED, AUDIT_NEEDS_REVIEW)).fetchone()["n"]
     if audit_findings:
         print("  published content decisions: %d" % audit_findings)
+    association_findings = conn.execute(
+        "SELECT COUNT(*) n FROM episodes WHERE association_audit=?",
+        (ASSOCIATION_NEEDS_REVIEW,)).fetchone()["n"]
+    if association_findings:
+        print("  article-link decisions: %d" % association_findings)
     pend = conn.execute(
         "SELECT COUNT(*) n FROM episodes WHERE status IN (?,?,?,?,?)"
         " AND is_new_upload=0",
@@ -4571,15 +5318,97 @@ def cmd_selftest() -> int:
         finally:
             globals()["api_get"] = original_api_get
 
+    def t_layered_article_evidence():
+        cfg = cfg_holder["cfg"]
+        echidna = (
+            "<p>Spoken word version of "
+            "<a href=\"https://en.wikipedia.org/wiki/"
+            "Short-beaked_Echidna?oldid=59005877\">"
+            "Short-beaked Echidna</a></p>")
+        parsed = parse_commons_recording_metadata(
+            echidna, "2006-06-26")
+        ensure(parsed["article"] == "Short-beaked Echidna"
+               and parsed["rev_id"] == 59005877,
+               "Commons description supplies article and exact oldid")
+        ensure(parsed["recorded_date"] == "2006-06-26"
+               and parsed["date_precision"] == 11,
+               "Commons description supplies the true recording date")
+        pandora = parse_commons_recording_metadata(
+            "<time datetime=\"2010-01-10\">10 January 2010</time>", "")
+        ensure(pandora["recorded_date"] == "2010-01-10",
+               "machine-readable Commons dates survive legacy transfers")
+
+        original_api_get = globals()["api_get"]
+
+        def fake_api_get(session, endpoint, params):
+            candidate = params.get("titles", "")
+            return {"query": {"pages": [{
+                "pageid": 123, "ns": 0, "title": candidate,
+                "fullurl": enwiki_article_url(candidate)}]}}
+
+        globals()["api_get"] = fake_api_get
+        try:
+            result = resolve_article_evidence(
+                cfg, object(), {"globalusage": [{
+                    "wiki": "en.wikipedia.org", "title": "Casper_Caveman",
+                    "url": enwiki_article_url("Casper Caveman")}]},
+                "File:Short-beaked Echidna.ogg",
+                description_html=echidna, date_text="2006-06-26",
+                wikidata=[{
+                    "item": "Q193182", "article": "Short-beaked Echidna",
+                    "recorded_date": "2006", "date_precision": 9}])
+            ensure(result["article"] == "Short-beaked Echidna"
+                   and result["source"] == "commons-description",
+                   "explicit Commons metadata beats an unrelated backlink")
+            ensure(result["rev_id"] == 59005877
+                   and result["audit"] == ASSOCIATION_NEEDS_REVIEW,
+                   "the exact revision is kept and disagreement is reviewable")
+            approved = {
+                "association_audit": ASSOCIATION_APPROVED,
+                "article_evidence_json": json.dumps(result["evidence"])}
+            preserve_association_approval(approved, result)
+            ensure(result["audit"] == ASSOCIATION_APPROVED,
+                   "an unchanged human association decision remains approved")
+            result["audit"] = ASSOCIATION_NEEDS_REVIEW
+            result["issues"] = result["issues"] + ["New evidence"]
+            preserve_association_approval(approved, result)
+            ensure(result["audit"] == ASSOCIATION_NEEDS_REVIEW,
+                   "changed evidence returns an approval to review")
+
+            def missing_api_get(session, endpoint, params):
+                return {"query": {"pages": [{
+                    "ns": 0, "title": params.get("titles", ""),
+                    "missing": True}]}}
+
+            globals()["api_get"] = missing_api_get
+            fallback = resolve_article_evidence(
+                cfg, object(), {"globalusage": []},
+                "File:Unhelpful recording name.ogg",
+                wikidata=[{
+                    "item": "Q42", "article": "Douglas Adams",
+                    "recorded_date": "2008", "date_precision": 9}])
+            ensure(fallback["article"] == "Douglas Adams"
+                   and fallback["source"] == "wikidata",
+                   "one exact Wikidata item is a safe fallback")
+            ensure(fallback["recorded_date"] == "2008"
+                   and fallback["date_source"] == "wikidata",
+                   "year-only Wikidata dates improve display metadata")
+        finally:
+            globals()["api_get"] = original_api_get
+
     def t_publish_article_recheck():
         cfg = cfg_holder["cfg"]
         conn = cfg_holder["conn"]
         with conn:
             conn.execute(
-                "UPDATE episodes SET first_upload_ts=?,article_title=NULL,"
-                " article_url=NULL,rev_id=NULL,rev_ts=NULL,rev_url=NULL"
+                "UPDATE episodes SET first_upload_ts=?,"
+                " article_title='Wrong Backlink',"
+                " article_url='https://en.wikipedia.org/wiki/Wrong_Backlink',"
+                " episode_title='Wrong Backlink',"
+                " rev_id=NULL,rev_ts=NULL,rev_url=NULL"
                 " WHERE pageid=99", ("2026-01-02T03:04:05Z",))
         original_api_get = globals()["api_get"]
+        original_wikidata = globals()["wikidata_audio_candidates"]
 
         def fake_api_get(session, endpoint, params):
             if endpoint == cfg.commons_api:
@@ -4592,6 +5421,8 @@ def cmd_selftest() -> int:
                 "revid": 7654321, "timestamp": "2026-01-01T12:00:00Z"}]}]}}
 
         globals()["api_get"] = fake_api_get
+        globals()["wikidata_audio_candidates"] = (
+            lambda cfg_arg, session, title: [])
         try:
             row = refresh_article_association_for_publish(
                 cfg, object(), conn, 99)
@@ -4602,11 +5433,12 @@ def cmd_selftest() -> int:
                    and row["rev_url"].endswith("oldid=7654321"),
                    "publication recheck pins the recorded article revision")
             ensure(row["episode_title"] == "Fresh Upload Article",
-                   "publication recheck replaces a filename-derived title")
+                   "publication recheck replaces a title inherited from a bad link")
             ensure(row["status"] == ST_DISCOVERED,
                    "article recheck does not publish or re-transcode audio")
         finally:
             globals()["api_get"] = original_api_get
+            globals()["wikidata_audio_candidates"] = original_wikidata
 
     def t_recent_published_repair_queue():
         cfg = cfg_holder["cfg"]
@@ -5372,6 +6204,8 @@ def cmd_selftest() -> int:
     check("deterministic content scanner + published audit",
           t_deterministic_content_scanner)
     check("article association fallback", t_article_resolution)
+    check("Commons/Wikidata layered article evidence",
+          t_layered_article_evidence)
     check("publication article recheck", t_publish_article_recheck)
     check("30-day published repair queue", t_recent_published_repair_queue)
     if have_ffmpeg:
@@ -5462,6 +6296,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="rate the feed item explicit and use neutral artwork")
     audit_rating.add_argument(
         "--clean", action="store_true", help="acknowledge the item as clean")
+    association = sub.add_parser(
+        "association",
+        help="audit Commons/Wikidata article-link evidence")
+    association_sub = association.add_subparsers(
+        dest="association_action", required=True)
+    association_sub.add_parser(
+        "audit", help="compare stored article links to Wikidata")
+    association_sub.add_parser(
+        "pending", help="list article-link disagreements")
     args = parser.parse_args(argv)
 
     if args.command == "selftest":
@@ -5485,6 +6328,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_review(cfg, args.review_action,
                               getattr(args, "pageid", 0), rating_value,
                               getattr(args, "force", False))
+        if args.command == "association":
+            return cmd_association(cfg, args.association_action)
         return {"init": cmd_init, "scan": cmd_scan, "refresh": cmd_refresh,
                 "inventory": cmd_inventory, "run": cmd_run,
                 "rebuild": cmd_rebuild, "status": cmd_status}[args.command](cfg)
