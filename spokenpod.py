@@ -4015,12 +4015,27 @@ text-decoration:none}.pager a:hover{border-color:var(--accent)}
 .pager .current{border-color:var(--accent);color:var(--accent);font-weight:600}
 .pager .gap{border-color:transparent;min-width:1rem;padding:.15rem}
 .episode-back{font-family:var(--mono);font-size:.8rem;margin:1.2rem 0}
+.multipart-nav{border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);
+padding:.8rem 0;margin:1rem 0 .2rem}
+.multipart-nav p{display:flex;align-items:baseline;justify-content:space-between;
+gap:1rem;margin:0 0 .55rem}
+.multipart-nav p b{font-size:.95rem}.multipart-nav p span{color:var(--muted);
+font-family:var(--mono);font-size:.7rem;text-transform:uppercase}
+.multipart-parts{display:flex;flex-wrap:wrap;gap:.45rem;list-style:none;margin:0;padding:0}
+.multipart-parts a,.multipart-parts span{display:flex;align-items:center;
+min-height:2rem;border:1px solid var(--rule);padding:.2rem .6rem;
+font-family:var(--mono);font-size:.75rem;text-decoration:none}
+.multipart-parts a:hover{border-color:var(--accent)}
+.multipart-parts .current{border-color:var(--accent);color:var(--accent);font-weight:700}
+.multipart-parts .pending{color:var(--muted);border-style:dashed}
+.multipart-parts small{font:inherit;font-size:.62rem;margin-left:.4rem}
 .episode-nav{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin:1.5rem 0}
 .episode-nav a{border-top:1px solid var(--rule);padding-top:.7rem;text-decoration:none}
 .episode-nav .older{text-align:right}.episode-detail{border-bottom:0}
 @media (max-width:520px){.slides,.thumb{float:none;width:100%}
 .slides img,.thumb{width:100%}.episode-nav{grid-template-columns:1fr}
-.episode-nav .older{text-align:left}}
+.episode-nav .older{text-align:left}.multipart-nav p{align-items:flex-start;
+flex-direction:column;gap:.1rem}}
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 """
 
@@ -4357,6 +4372,47 @@ def _episode_entry(cfg: Config, r: sqlite3.Row, detail: bool = False) -> str:
            _social_widgets(cfg, r["pageid"])))
 
 
+def _multipart_navigation(
+        cfg: Config, row: sqlite3.Row,
+        series_info: Dict[int, Dict[str, Any]],
+        series_members: Dict[str, List[sqlite3.Row]],
+        series_titles: Dict[str, str]) -> str:
+    """Link published sibling parts without inventing pages for held parts."""
+    current = series_info.get(int(row["pageid"]))
+    if not current:
+        return ""
+    e = html.escape
+    members = sorted(
+        series_members.get(current["key"], []),
+        key=lambda member: series_info[int(member["pageid"])]["order"])
+    if len(members) < 2:
+        return ""
+    base_title = series_titles.get(
+        current["key"],
+        normalize_episode_title(row["article_title"] or
+                                fallback_title(row["commons_title"])))
+    parts = []
+    for member in members:
+        member_id = int(member["pageid"])
+        label = "Part %s" % series_info[member_id]["part"]
+        if member_id == int(row["pageid"]):
+            part = ("<span class=\"current\" aria-current=\"page\">%s</span>" %
+                    e(label))
+        elif member["status"] == ST_PUBLISHED:
+            part = "<a href=\"%s\">%s</a>" % (
+                e(episode_url(cfg, member_id)), e(label))
+        else:
+            part = ("<span class=\"pending\" title=\"Not yet released\">%s"
+                    "<small>not yet released</small></span>" % e(label))
+        parts.append("<li>%s</li>" % part)
+    return (
+        "<nav class=\"multipart-nav\" aria-label=\"Navigate parts of %s\">"
+        "<p><b>%s</b><span>Part %s of %d</span></p>"
+        "<ol class=\"multipart-parts\">%s</ol></nav>"
+        % (e(base_title), e(base_title), e(str(current["part"])),
+           current["total"], "".join(parts)))
+
+
 def _pager(cfg: Config, current: int, total: int) -> str:
     if total <= 1:
         return ""
@@ -4426,6 +4482,18 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
     episodes_root = os.path.join(cfg.web_dir, "episodes")
     os.makedirs(episodes_root, exist_ok=True)
     published_ids = {str(row["pageid"]) for row in all_rows}
+    multipart_catalog = conn.execute(
+        "SELECT pageid,commons_title,article_title,episode_title,drip_rank,"
+        " first_upload_ts,status FROM episodes").fetchall()
+    site_series_info = multipart_series_info(multipart_catalog)
+    site_series_titles = multipart_series_base_titles(
+        multipart_catalog, site_series_info)
+    site_series_members: Dict[str, List[sqlite3.Row]] = {}
+    for member in multipart_catalog:
+        member_series = site_series_info.get(int(member["pageid"]))
+        if member_series:
+            site_series_members.setdefault(
+                member_series["key"], []).append(member)
     for index, row in enumerate(all_rows):
         pageid = row["pageid"]
         title = row["episode_title"] or fallback_title(row["commons_title"])
@@ -4452,8 +4520,12 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
         back = ("<p class=\"episode-back\"><a href=\"%s\">All episodes</a> "
                 "&middot; <a href=\"%s/archive.html\">Archive &amp; search</a></p>"
                 % (e(cfg.site_url), e(cfg.base_url)))
+        multipart_nav = _multipart_navigation(
+            cfg, row, site_series_info, site_series_members,
+            site_series_titles)
         body = (_masthead(cfg, len(all_rows)) + back
-                + _episode_entry(cfg, row, detail=True) + episode_nav + footer)
+                + multipart_nav + _episode_entry(cfg, row, detail=True)
+                + episode_nav + footer)
         art_path = os.path.join(cfg.ep_art_dir, "%d.jpg" % pageid)
         image_url = ("%s/art/episodes/%d.jpg" % (cfg.base_url, pageid)
                      if not row["explicit"] and row["has_art"]
@@ -6038,6 +6110,13 @@ def cmd_selftest() -> int:
                       with_file=False)  # published row w/o file must be excluded
         _fake_episode(conn, cfg, 203, "Explicit Example", published=True,
                       with_file=True, images=2, explicit=1)
+        for pid, title in (
+                (901, "Test Series-pt1"),
+                (902, "Test Series-pt2"),
+                (903, "Test Series-pt3")):
+            _fake_episode(conn, cfg, pid, title, published=True, with_file=True)
+        _fake_episode(conn, cfg, 904, "Test Series-pt4",
+                      published=False, with_file=False)
         for pid in range(800, 826):
             _fake_episode(conn, cfg, pid, "Older Episode %d" % pid,
                           published=True, with_file=True)
@@ -6049,6 +6128,15 @@ def cmd_selftest() -> int:
             conn.execute(
                 "UPDATE episodes SET published_at='2000-01-01T00:00:00+00:00'"
                 " WHERE pageid BETWEEN 800 AND 825")
+            conn.execute(
+                "UPDATE episodes SET article_title='Test Series'"
+                " WHERE pageid BETWEEN 901 AND 904")
+            conn.execute(
+                "UPDATE episodes SET status=?,duration_s=61,"
+                " content_review=? WHERE pageid=904",
+                (ST_PREPARED, REVIEW_AUTO_CLEAN))
+        ensure(normalize_multipart_episode_titles(conn) == 4,
+               "render fixture receives stable multipart labels")
         render_chapters(cfg, conn)
         feed_path = render_feed(cfg, conn)
         tree = ET.parse(feed_path)
@@ -6130,7 +6218,7 @@ def cmd_selftest() -> int:
         page_two_path = os.path.join(cfg.web_dir, "page", "2", "index.html")
         ensure(os.path.isfile(page_two_path), "second listing page generated")
         page_two = open(page_two_path, encoding="utf-8").read()
-        ensure(page_two.count("<article class=\"ep\"") == 9
+        ensure(page_two.count("<article class=\"ep\"") == 12
                and "Page 2 of 2" in page_two
                and "https://example.test/podcast/" in page_two,
                "second listing page contains the remaining episodes and navigation")
@@ -6145,6 +6233,29 @@ def cmd_selftest() -> int:
                and "class=\"vote\"" in episode_page
                and "preload=\"none\"" in episode_page,
                "episode page retains sources, social controls, and lazy audio")
+        series_page = open(
+            os.path.join(cfg.web_dir, "episodes", "902", "index.html"),
+            encoding="utf-8").read()
+        ensure("aria-label=\"Navigate parts of Test Series\"" in series_page
+               and "Part 2 of 4" in series_page
+               and "aria-current=\"page\">Part 2</span>" in series_page,
+               "multipart page identifies its series and current part")
+        ensure("href=\"https://example.test/podcast/episodes/901/\">Part 1</a>"
+               in series_page
+               and "href=\"https://example.test/podcast/episodes/903/\">Part 3</a>"
+               in series_page,
+               "multipart page links every published sibling")
+        ensure("class=\"pending\" title=\"Not yet released\">Part 4"
+               in series_page
+               and "episodes/904/" not in series_page,
+               "multipart page labels an unreleased sibling without a broken link")
+        for pid in (901, 903):
+            sibling_page = open(
+                os.path.join(cfg.web_dir, "episodes", str(pid), "index.html"),
+                encoding="utf-8").read()
+            ensure("href=\"https://example.test/podcast/episodes/902/\">Part 2</a>"
+                   in sibling_page,
+                   "published siblings link back to the middle part")
         arch = open(os.path.join(cfg.web_dir, "archive.html"), encoding="utf-8").read()
         ensure("Curated &amp; maintained by Test Person." in arch,
                "maintainer credit rendered in archive footer")
