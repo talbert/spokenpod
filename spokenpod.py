@@ -175,6 +175,7 @@ DEFAULT_CONTENT_SOFT_TEXT_TERMS = (
 )
 FLAG_NO_ARTICLE = "No verified English Wikipedia article link"
 FLAG_ARTICLE_ASSOCIATION = "Article-link evidence needs review"
+FLAG_SHORT_ARCHIVE_PREFIX = "Archive duration review"
 
 ASSOCIATION_CLEAN = "clean"
 ASSOCIATION_NEEDS_REVIEW = "needs-review"
@@ -726,6 +727,57 @@ def multipart_batch_dependencies(conn: sqlite3.Connection,
     return dependencies
 
 
+def archive_review_durations(
+        conn: sqlite3.Connection,
+        rows: Iterable[sqlite3.Row]) -> Dict[int, float]:
+    """Return the duration used by the archive-only short-recording gate.
+
+    Established multipart recordings are judged as a complete work. If any
+    member lacks a known duration, defer the decision rather than holding one
+    short part prematurely.
+    """
+    values = list(rows)
+    catalog = conn.execute(
+        "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts,"
+        " duration_s,source_duration_s FROM episodes").fetchall()
+    info = multipart_series_info(catalog)
+    totals: Dict[str, float] = {}
+    incomplete = set()
+    for item in catalog:
+        series = info.get(int(item["pageid"]))
+        if not series:
+            continue
+        duration = float(item["duration_s"] or item["source_duration_s"] or 0)
+        if duration <= 0:
+            incomplete.add(series["key"])
+        else:
+            totals[series["key"]] = totals.get(series["key"], 0.0) + duration
+
+    result: Dict[int, float] = {}
+    for row in values:
+        pid = int(row["pageid"])
+        series = info.get(pid)
+        if series:
+            result[pid] = (0.0 if series["key"] in incomplete
+                           else totals.get(series["key"], 0.0))
+        else:
+            result[pid] = float(
+                row["duration_s"] or row["source_duration_s"] or 0)
+    return result
+
+
+def needs_archive_duration_review(cfg: "Config", row: sqlite3.Row,
+                                  review_duration_s: float) -> bool:
+    """Whether an archival recording needs a human duration decision."""
+    return bool(
+        cfg.review_enabled
+        and cfg.archive_review_min_seconds > 0
+        and not bool(row["is_new_upload"])
+        and row["content_review"] not in (
+            REVIEW_APPROVED_CLEAN, REVIEW_APPROVED_EXPLICIT)
+        and 0 < review_duration_s < cfg.archive_review_min_seconds)
+
+
 def best_class(assessments: Optional[Dict[str, Any]]) -> str:
     """Highest content-assessment class across WikiProjects (current rating,
     not the rating at recording time -- surfaced as such in the UI)."""
@@ -844,6 +896,8 @@ class Config:
         self.max_archive_per_day = getint(
             "pipeline", "max_archive_per_day", legacy_max, 1, 100)
         self.selection_pool = getint("pipeline", "selection_pool", 40, 1, 200)
+        self.archive_review_min_seconds = getint(
+            "pipeline", "archive_review_min_seconds", 0, 0, 3600)
         self.prepare_min_free_gb = getint(
             "pipeline", "prepare_min_free_gb", 40, 1, 2000)
         self.bitrate_kbps = getint("pipeline", "bitrate_kbps", 96, 32, 320)
@@ -2852,7 +2906,8 @@ def evaluate_episode_content(
 def screen_episode_content(cfg: Config, session: requests.Session,
                            conn: sqlite3.Connection, pageid: int,
                            force: bool = False,
-                           rendered_holder: Optional[Dict[str, str]] = None
+                           rendered_holder: Optional[Dict[str, str]] = None,
+                           archive_review_duration_s: Optional[float] = None
                            ) -> sqlite3.Row:
     """Pause a prepared episode when deterministic signals need review."""
     row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
@@ -2873,6 +2928,26 @@ def screen_episode_content(cfg: Config, session: requests.Session,
     if rendered_holder is not None:
         rendered_holder["metadata_checked"] = "1"
     flags = list(result["flags"])
+    if (archive_review_duration_s is not None
+            and needs_archive_duration_review(
+                cfg, row, archive_review_duration_s)):
+        own_duration = float(row["duration_s"] or 0)
+        if abs(archive_review_duration_s - own_duration) > 0.5:
+            detail = "multipart series totals %s" % hms(
+                archive_review_duration_s)
+        else:
+            detail = "recording is %s" % hms(archive_review_duration_s)
+        flag = "%s: %s, under %s minimum" % (
+            FLAG_SHORT_ARCHIVE_PREFIX, detail,
+            hms(cfg.archive_review_min_seconds))
+        flags.insert(0, flag)
+        result["evidence"].append({
+            "source": "Archive duration",
+            "term": "minimum-duration",
+            "severity": "review",
+            "count": 1,
+            "detail": flag,
+        })
     if row["association_audit"] == ASSOCIATION_NEEDS_REVIEW:
         flags.insert(0, FLAG_ARTICLE_ASSOCIATION)
         for issue in _association_issues(row):
@@ -3413,18 +3488,29 @@ def screen_prepared_archive_pool(cfg: Config, session: requests.Session,
             "SELECT * FROM episodes WHERE is_new_upload=0 AND status=?"
             " AND duration_s>0", (ST_PREPARED,)).fetchall()
         rows = sequence_publishable_rows(conn, rows)[:cfg.selection_pool]
+        review_durations = archive_review_durations(conn, rows)
+
+        def duration_hold_needed(row: sqlite3.Row) -> bool:
+            return needs_archive_duration_review(
+                cfg, row, review_durations.get(int(row["pageid"]), 0.0))
+
         unscreened = [row for row in rows
                       if (not row["content_review"]
                           or (row["content_review"] == REVIEW_AUTO_CLEAN
-                              and not row["content_scanned_at"]))
+                              and not row["content_scanned_at"])
+                          or duration_hold_needed(row))
                       and row["pageid"] not in attempted]
         if not unscreened:
             break
         for row in unscreened:
             attempted.add(row["pageid"])
             try:
+                duration_hold = duration_hold_needed(row)
                 result = screen_episode_content(
-                    cfg, session, conn, row["pageid"])
+                    cfg, session, conn, row["pageid"],
+                    force=duration_hold,
+                    archive_review_duration_s=review_durations.get(
+                        int(row["pageid"]), 0.0))
                 if result["status"] == ST_REVIEW:
                     stats["held"] += 1
                 else:
@@ -4968,8 +5054,11 @@ def cmd_review(cfg: Config, action: str, pageid: int = 0,
                 " reviewed_at=NULL,updated_at=?"
                 " WHERE pageid=?",
                 (ST_PREPARED, now, pageid))
+        review_duration = archive_review_durations(
+            conn, [row]).get(pageid, 0.0)
         result = screen_episode_content(
-            cfg, build_session(cfg), conn, pageid, force=True)
+            cfg, build_session(cfg), conn, pageid, force=True,
+            archive_review_duration_s=review_duration)
         print("Rescan #%d: %s" % (pageid, result["content_review"]))
         if result["status"] == ST_REVIEW:
             print_pending_reviews(conn)
@@ -5037,6 +5126,9 @@ def cmd_status(cfg: Config) -> int:
     print("  runtime target: %d minutes/day in %s; archive batch min %d, cap %d"
           % (cfg.target_minutes_per_day, cfg.accounting_timezone_name,
              cfg.min_episodes_per_day, cfg.max_archive_per_day))
+    if cfg.archive_review_min_seconds:
+        print("  archive duration review: under %s held as they reach the queue;"
+              " new uploads exempt" % hms(cfg.archive_review_min_seconds))
     credit = runtime_credit_state(conn)
     if credit is None:
         print("  archive runtime balance: initializes from feed history at next run")
@@ -5133,7 +5225,8 @@ def _selftest_config(tmp: str) -> "Config":
             "[pipeline]\ntarget_minutes_per_day = 30\n"
             "accounting_timezone = America/Denver\n"
             "min_episodes_per_day = 1\nmax_archive_per_day = 12\n"
-            "selection_pool = 40\nprepare_min_free_gb = 1\n"
+            "selection_pool = 40\narchive_review_min_seconds = 90\n"
+            "prepare_min_free_gb = 1\n"
             "[content]\nscan_recorded_revision = false\n"
             "scan_commons_metadata = false\nscan_parent_categories = false\n"
             "[paths]\ndata_dir = %s\nweb_dir = %s\n"
@@ -6191,6 +6284,102 @@ def cmd_selftest() -> int:
                "a held first part also holds its continuations")
         conn.close()
 
+    def t_archive_duration_review():
+        duration_tmp = os.path.join(tmp, "archive-duration-review")
+        os.makedirs(duration_tmp, exist_ok=True)
+        cfg = _selftest_config(duration_tmp)
+        cfg.ensure_dirs()
+        conn = db_connect(cfg)
+        episodes = (
+            (301, "Short standalone", 80.0, 0),
+            (302, "At threshold", 90.0, 0),
+            (303, "New short upload", 30.0, 1),
+            (304, "Combined work-pt1", 40.0, 0),
+            (305, "Combined work-pt2", 55.0, 0),
+            (306, "Tiny work-pt1", 30.0, 0),
+            (307, "Tiny work-pt2", 40.0, 0),
+        )
+        for pid, title, duration, is_new in episodes:
+            _fake_episode(
+                conn, cfg, pid, title, published=False, with_file=False,
+                is_new=is_new, rank=float(pid))
+            with conn:
+                conn.execute(
+                    "UPDATE episodes SET status=?,duration_s=?,"
+                    " source_duration_s=?,content_review=?,content_scanned_at=?"
+                    " WHERE pageid=?",
+                    (ST_PREPARED, duration, duration, REVIEW_AUTO_CLEAN,
+                     iso(utcnow()), pid))
+        rows = conn.execute(
+            "SELECT * FROM episodes ORDER BY pageid").fetchall()
+        durations = archive_review_durations(conn, rows)
+        ensure(durations[301] == 80.0, "standalone uses its own duration")
+        ensure(durations[304] == 95.0 and durations[305] == 95.0,
+               "multipart work uses combined duration")
+        ensure(durations[306] == 70.0 and durations[307] == 70.0,
+               "short multipart work remains reviewable")
+        by_id = {int(row["pageid"]): row for row in rows}
+        ensure(needs_archive_duration_review(cfg, by_id[301], durations[301]),
+               "short archive recording is held")
+        ensure(not needs_archive_duration_review(
+            cfg, by_id[302], durations[302]),
+            "recording at the boundary is eligible")
+        ensure(not needs_archive_duration_review(
+            cfg, by_id[303], durations[303]),
+            "new uploads bypass the duration gate")
+        ensure(not needs_archive_duration_review(
+            cfg, by_id[304], durations[304]),
+            "combined multipart work clears the boundary")
+        ensure(needs_archive_duration_review(
+            cfg, by_id[306], durations[306]),
+            "short multipart work is held by combined duration")
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET article_title=episode_title,"
+                " article_url='https://en.wikipedia.org/wiki/Test'"
+                " WHERE pageid IN (301,303)")
+        original_association = globals()[
+            "refresh_article_association_for_publish"]
+        original_metadata = globals()["fetch_article_screen_metadata"]
+
+        def fake_association(cfg_arg, session, conn_arg, pageid):
+            return conn_arg.execute(
+                "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+
+        def fake_metadata(cfg_arg, session, article):
+            return [], "A short test article.", ""
+
+        globals()["refresh_article_association_for_publish"] = fake_association
+        globals()["fetch_article_screen_metadata"] = fake_metadata
+        try:
+            held = screen_episode_content(
+                cfg, object(), conn, 301, force=True,
+                archive_review_duration_s=durations[301])
+            new_clean = screen_episode_content(
+                cfg, object(), conn, 303, force=True,
+                archive_review_duration_s=durations[303])
+        finally:
+            globals()["refresh_article_association_for_publish"] = (
+                original_association)
+            globals()["fetch_article_screen_metadata"] = original_metadata
+        ensure(held["status"] == ST_REVIEW
+               and FLAG_SHORT_ARCHIVE_PREFIX in held["content_flags_json"],
+               "archive screen records an explained duration hold")
+        ensure(new_clean["status"] == ST_PREPARED
+               and FLAG_SHORT_ARCHIVE_PREFIX not in (
+                   new_clean["content_flags_json"] or ""),
+               "new upload stays eligible through the real content screen")
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,content_review=? WHERE pageid=?",
+                (ST_PREPARED, REVIEW_APPROVED_CLEAN, 301))
+        approved = conn.execute(
+            "SELECT * FROM episodes WHERE pageid=301").fetchone()
+        ensure(not needs_archive_duration_review(
+            cfg, approved, durations[301]),
+            "human approval releases a short archive recording")
+        conn.close()
+
     check("slugify safety", t_slugify)
     check("text helpers", t_text_helpers)
     check("contract helpers", t_contracts)
@@ -6199,6 +6388,7 @@ def cmd_selftest() -> int:
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
     check("multipart archive sequencing", t_multipart_ordering)
+    check("archive duration review gate", t_archive_duration_review)
     check("persistent runtime credit ledger", t_runtime_credit_ledger)
     check("content review gate", t_content_review_gate)
     check("deterministic content scanner + published audit",

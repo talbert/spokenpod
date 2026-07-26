@@ -119,6 +119,12 @@ appears, the full screen runs again and a clean new upload can publish promptly.
 When an archive batch is due, the selector fills its runtime deficit from later
 clean recordings, so a hold does not block the batch.
 
+Archive recordings shorter than `archive_review_min_seconds` are also held as
+they reach the selection pool. New uploads bypass this duration-only gate and
+continue to publish promptly. Established multipart works are compared by
+their combined duration. A moderator can approve a short recording normally;
+the recording is retained privately unless it is explicitly excluded.
+
 ```
 python3 /opt/spokenpod/spokenpod.py \
   -c /etc/spokenpod/config.ini review pending
@@ -316,11 +322,14 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   `target_minutes_per_day` against the persistent runtime balance, and selects
   prepared archive recordings only when the balance is negative. New uploads
   always publish immediately, bypass the archive safety ceiling, and credit
-  their complete runtime to the balance. Multipart archive recordings keep the
-  earliest random slot assigned to any member of the series, then publish in
-  part order from that point. A continuation waits if an earlier part is held
-  or has not passed content screening; an intervening runtime-credit pause can
-  still place successive parts on different eligible archive days.
+  their complete runtime to the balance. Archive recordings below
+  `archive_review_min_seconds` pause for review as they reach the queue; new
+  uploads are exempt, and multipart works use their combined duration.
+  Multipart archive recordings keep the earliest random slot assigned to any
+  member of the series, then publish in part order from that point. A
+  continuation waits if an earlier part is held or has not passed content
+  screening; an intervening runtime-credit pause can still place successive
+  parts on different eligible archive days.
 * `rebuild` re-renders chapters JSON, feed, paginated listings, permanent
   episode pages, archive, and episodes.json from the database without touching
   the network.
