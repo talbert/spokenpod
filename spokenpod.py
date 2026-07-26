@@ -266,8 +266,12 @@ _ARTICLE_AUTHORS_RE = re.compile(
     r"\s+authors\s+of\s+(?:the\s+)?article\b.*$", re.IGNORECASE)
 _LEGACY_UPLOADER_RE = re.compile(
     r"(?:the\s+)?original\s+uploader\s+was\s+(.+?)\s+at\s+"
-    r"(?:the\s+)?(?:english(?:-language)?\s+wikipedia|"
-    r"en(?:\.wikipedia(?:\.org)?)?)\s*\.?\s*$",
+    r"(?:the\s+)?(?:[a-z][a-z -]*\s+wikipedia|"
+    r"[a-z][a-z0-9-]*(?:\.wikipedia(?:\.org)?)?)\s*\.?\s*$",
+    re.IGNORECASE)
+_LEGACY_WIKIPEDIA_CREDIT_RE = re.compile(
+    r"(.+?)\s+at\s+(?:the\s+)?(?:[a-z][a-z -]*\s+wikipedia|"
+    r"[a-z][a-z0-9-]*(?:\.wikipedia(?:\.org)?)?)\s*\.?\s*$",
     re.IGNORECASE)
 
 
@@ -303,6 +307,9 @@ def reader_from_artist(text: str) -> str:
         if reader:
             return reader
     match = _LEGACY_UPLOADER_RE.fullmatch(plain)
+    if match:
+        return match.group(1).strip()
+    match = _LEGACY_WIKIPEDIA_CREDIT_RE.fullmatch(plain)
     if match:
         return match.group(1).strip()
     return plain
@@ -1128,6 +1135,24 @@ def normalize_stored_episode_titles(conn: sqlite3.Connection) -> int:
     return len(updates)
 
 
+def normalize_stored_reader_credits(conn: sqlite3.Connection) -> int:
+    """Apply current Commons credit parsing to legacy stored reader strings."""
+    rows = conn.execute(
+        "SELECT pageid,artist FROM episodes"
+        " WHERE artist IS NOT NULL AND TRIM(artist)<>''").fetchall()
+    updates = []
+    for row in rows:
+        reader = reader_from_artist(row["artist"])
+        if reader and reader != row["artist"]:
+            updates.append((reader, row["pageid"]))
+    if updates:
+        with conn:
+            conn.executemany(
+                "UPDATE episodes SET artist=? WHERE pageid=?", updates)
+        log.info("normalized %d stored reader credit(s)", len(updates))
+    return len(updates)
+
+
 def db_connect(cfg: Config) -> sqlite3.Connection:
     conn = sqlite3.connect(cfg.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -1160,6 +1185,7 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
         if name not in columns:
             conn.execute("ALTER TABLE episodes ADD COLUMN %s %s" % (name, decl))
     normalize_stored_episode_titles(conn)
+    normalize_stored_reader_credits(conn)
     normalize_multipart_episode_titles(conn)
     return conn
 
@@ -5395,6 +5421,15 @@ def cmd_selftest() -> int:
         ensure(reader_from_artist(
             "The original uploader was OldReader at en.wikipedia.org.")
                == "OldReader", "legacy en.wikipedia transfer yields the uploader")
+        ensure(reader_from_artist(
+            '<a href="https://en.wikipedia.org/wiki/User:M4th5">M4th5</a> '
+            'at <a href="https://en.wikipedia.org/wiki/">English Wikipedia</a>')
+               == "M4th5",
+               "direct legacy English Wikipedia credit yields only the user")
+        ensure(reader_from_artist(
+            "The original uploader was Xhienne at French Wikipedia .")
+               == "Xhienne",
+               "legacy non-English Wikipedia transfer yields only the user")
         ensure(reader_from_artist("<a href='x'>Jane &amp; Joe</a>") == "Jane & Joe",
                "ordinary Commons Artist credit is preserved")
         ensure(fallback_title("File:En-Elizabeth Needham-article.oga")
@@ -5702,6 +5737,15 @@ def cmd_selftest() -> int:
                           with_file=False, rank=rank)
         _fake_episode(conn, cfg, 99, "Fresh Upload", published=False,
                       with_file=False, is_new=1)
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET artist=? WHERE pageid=1",
+                ("M4th5 at English Wikipedia",))
+        ensure(normalize_stored_reader_credits(conn) == 1
+               and conn.execute(
+                   "SELECT artist FROM episodes WHERE pageid=1"
+               ).fetchone()[0] == "M4th5",
+               "stored legacy reader credits are repaired")
         ensure(pick_new_uploads(cfg, conn) == [99], "new upload selected first")
         ensure(pick_archive_candidates(cfg, conn, 2) == [2, 4],
                "drip follows stable random rank")
