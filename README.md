@@ -116,8 +116,8 @@ need two distinct matches or three occurrences. A match never automatically
 calls an episode explicit. Missing article links are held too, but linkage-only
 holds are automatically retried (five every two hours by default). If a link
 appears, the full screen runs again and a clean new upload can publish promptly.
-When an archive batch is due, the selector fills its runtime deficit from later
-clean recordings, so a hold does not block the batch.
+When an archive batch is due, the selector advances through the frozen
+center-out sequence of clean recordings, so a hold does not block the batch.
 
 Archive recordings shorter than `archive_review_min_seconds` are also held as
 they reach the selection pool. New uploads bypass this duration-only gate and
@@ -311,7 +311,7 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * `prepare` resumably transcodes archive recordings into private storage;
   `prepare-backlog.sh` runs it at low CPU/I/O priority.
 * `status` shows inventory/preparation progress, today's duration, the runtime
-  credit or deficit, the next five drip picks, and exhausted-retry errors.
+  credit or deficit, the next five archive picks, and exhausted-retry errors.
 * `review scan` screens the upcoming selection pool; `review pending` lists
   held recordings and the exact evidence that triggered them. `review
   audit-published` performs the report-only retrospective audit.
@@ -325,11 +325,13 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   their complete runtime to the balance. Archive recordings below
   `archive_review_min_seconds` pause for review as they reach the queue; new
   uploads are exempt, and multipart works use their combined duration.
-  Multipart archive recordings keep the earliest random slot assigned to any
-  member of the series, then publish in part order from that point. A
-  continuation waits if an earlier part is held or has not passed content
-  screening; an intervening runtime-credit pause can still place successive
-  parts on different eligible archive days.
+  With `archive_duration_center_seconds` enabled, remaining archive works are
+  frozen into a persistent order: nearest below the center, nearest above it,
+  then outward on alternating sides. This sequence does not reset each day.
+  Multipart works are positioned by their combined runtime; their recordings
+  occupy consecutive slots in part order. A continuation waits if an earlier
+  part is held or has not passed content screening, and a runtime-credit pause
+  can still place successive parts on different eligible archive days.
 * `rebuild` re-renders chapters JSON, feed, paginated listings, permanent
   episode pages, archive, and episodes.json from the database without touching
   the network.
@@ -339,7 +341,7 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   if `run` is repeated. Surplus minutes carry forward; two 45-minute new uploads
   leave 60 minutes of credit after that day's target and pause the next two
   archive batches. Missed scheduler days do not create a catch-up flood.
-* Feed/site are pure functions of the database; `selftest` (20 checks)
+* Feed/site are pure functions of the database; `selftest` (23 checks)
   verifies this plus injection-safety, drip math, transcode, image ops,
   extractor behavior, and chapters. Run it after any edit.
 

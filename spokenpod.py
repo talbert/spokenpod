@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spokenpod 2.6 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+spokenpod 2.10 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
 into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
 with search, per-episode article imagery, and optional community votes/comments.
 
@@ -15,7 +15,8 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
     screen    deterministic title/category/text signals pause for human review
     select    all genuinely-new uploads immediately; one daily archive batch
               spends a persistent runtime balance averaging the configured
-              number of minutes per accounting-timezone day
+              number of minutes per accounting-timezone day; archive works
+              follow a frozen center-out duration order
     enrich    imageinfo (url/sha1/license/reader) + explicit Commons article
               metadata, globalusage, unambiguous Wikidata P989, or a verified
               filename fallback -> article; exact oldid/date when supplied,
@@ -107,7 +108,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.9.0"
+VERSION = "2.10.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -668,10 +669,13 @@ def order_archive_rows(conn: sqlite3.Connection,
     info = multipart_series_info(catalog)
 
     def key(row: sqlite3.Row) -> Tuple[Any, ...]:
+        archive_order = row["archive_order"]
+        if archive_order is not None:
+            return (0, int(archive_order), 0, "", int(row["pageid"]))
         series = info.get(int(row["pageid"]))
         if not series:
-            return (float(row["drip_rank"]), 0, "", int(row["pageid"]))
-        return (series["rank"], series["order"],
+            return (1, float(row["drip_rank"]), 0, "", int(row["pageid"]))
+        return (1, series["rank"], series["order"],
                 row["first_upload_ts"] or "", int(row["pageid"]))
     return sorted(values, key=key)
 
@@ -903,6 +907,8 @@ class Config:
         self.max_archive_per_day = getint(
             "pipeline", "max_archive_per_day", legacy_max, 1, 100)
         self.selection_pool = getint("pipeline", "selection_pool", 40, 1, 200)
+        self.archive_duration_center_seconds = getint(
+            "pipeline", "archive_duration_center_seconds", 0, 0, 86400)
         self.archive_review_min_seconds = getint(
             "pipeline", "archive_review_min_seconds", 0, 0, 3600)
         self.prepare_min_free_gb = getint(
@@ -1065,6 +1071,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     cm_timestamp    TEXT,                   -- when the file joined the category
     is_new_upload   INTEGER NOT NULL DEFAULT 0,
     drip_rank       REAL    NOT NULL,       -- stable random order for the drip
+    archive_order   INTEGER,                -- frozen center-out archive order
     status          TEXT    NOT NULL DEFAULT 'discovered',
     attempts        INTEGER NOT NULL DEFAULT 0,
     last_error      TEXT,
@@ -1162,6 +1169,7 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(episodes)")}
     for name, decl in (("source_duration_s", "REAL"),
+                       ("archive_order", "INTEGER"),
                        ("prepared_at", "TEXT"),
                        ("explicit", "INTEGER NOT NULL DEFAULT 0"),
                        ("content_review", "TEXT NOT NULL DEFAULT ''"),
@@ -1187,6 +1195,7 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
     normalize_stored_episode_titles(conn)
     normalize_stored_reader_credits(conn)
     normalize_multipart_episode_titles(conn)
+    ensure_center_out_archive_order(cfg, conn)
     return conn
 
 
@@ -1199,6 +1208,128 @@ def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
     with conn:
         conn.execute("INSERT INTO meta(k,v) VALUES(?,?) "
                      "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, value))
+
+
+ARCHIVE_ORDER_CENTER_KEY = "archive_order_center_seconds_v1"
+
+
+def assign_center_out_archive_order(conn: sqlite3.Connection,
+                                    center_seconds: int) -> int:
+    """Freeze unpublished archive works from the duration center outward.
+
+    Standalone recordings are individual works. Multipart recordings are
+    positioned by their combined runtime and their members occupy consecutive
+    slots in part order. A series that has already begun stays at the head.
+    """
+    require(center_seconds > 0, "archive duration center is positive")
+    catalog = conn.execute(
+        "SELECT * FROM episodes WHERE is_new_upload=0").fetchall()
+    remaining = [row for row in catalog if row["status"] != ST_PUBLISHED]
+    series_info = multipart_series_info(catalog)
+    full_series: Dict[str, List[sqlite3.Row]] = {}
+    for row in catalog:
+        series = series_info.get(int(row["pageid"]))
+        if series:
+            full_series.setdefault(series["key"], []).append(row)
+
+    grouped: Dict[Tuple[str, Any], List[sqlite3.Row]] = {}
+    for row in remaining:
+        series = series_info.get(int(row["pageid"]))
+        key: Tuple[str, Any] = (
+            ("series", series["key"]) if series
+            else ("episode", int(row["pageid"])))
+        grouped.setdefault(key, []).append(row)
+
+    works = []
+    for key, members in grouped.items():
+        series_key = key[1] if key[0] == "series" else None
+        complete_members = full_series.get(series_key, members)
+        duration = sum(float(
+            row["duration_s"] or row["source_duration_s"] or 0)
+            for row in complete_members)
+        random_rank = min(float(row["drip_rank"]) for row in complete_members)
+        published = [
+            row for row in complete_members if row["status"] == ST_PUBLISHED]
+        started_at = min(
+            (row["published_at"] or "" for row in published), default="")
+
+        def member_key(row: sqlite3.Row) -> Tuple[Any, ...]:
+            series = series_info.get(int(row["pageid"]))
+            return (
+                series["order"] if series else 0,
+                row["first_upload_ts"] or "",
+                int(row["pageid"]))
+
+        works.append({
+            "key": key,
+            "members": sorted(members, key=member_key),
+            "duration": duration,
+            "random_rank": random_rank,
+            "ongoing": bool(published),
+            "started_at": started_at,
+        })
+
+    ongoing = sorted(
+        (work for work in works if work["ongoing"]),
+        key=lambda work: (
+            work["started_at"], work["random_rank"], str(work["key"])))
+    available = [work for work in works if not work["ongoing"]]
+    known = [work for work in available if work["duration"] > 0]
+    unknown = sorted(
+        (work for work in available if work["duration"] <= 0),
+        key=lambda work: (work["random_rank"], str(work["key"])))
+    left = sorted(
+        (work for work in known if work["duration"] <= center_seconds),
+        key=lambda work: (
+            -work["duration"], work["random_rank"], str(work["key"])))
+    right = sorted(
+        (work for work in known if work["duration"] > center_seconds),
+        key=lambda work: (
+            work["duration"], work["random_rank"], str(work["key"])))
+
+    ordered = list(ongoing)
+    for index in range(max(len(left), len(right))):
+        if index < len(left):
+            ordered.append(left[index])
+        if index < len(right):
+            ordered.append(right[index])
+    ordered.extend(unknown)
+
+    updates = []
+    archive_order = 1
+    for work in ordered:
+        for row in work["members"]:
+            updates.append((archive_order, int(row["pageid"])))
+            archive_order += 1
+
+    with conn:
+        conn.execute(
+            "UPDATE episodes SET archive_order=NULL"
+            " WHERE is_new_upload=0 AND status<>?", (ST_PUBLISHED,))
+        conn.executemany(
+            "UPDATE episodes SET archive_order=? WHERE pageid=?", updates)
+        conn.execute(
+            "INSERT INTO meta(k,v) VALUES(?,?)"
+            " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (ARCHIVE_ORDER_CENTER_KEY, str(int(center_seconds))))
+    log.info(
+        "froze center-out archive order for %d recording(s) in %d work(s)"
+        " around %s", len(updates), len(ordered), hms(center_seconds))
+    return len(updates)
+
+
+def ensure_center_out_archive_order(cfg: Config,
+                                    conn: sqlite3.Connection) -> int:
+    center = cfg.archive_duration_center_seconds
+    if center <= 0:
+        return 0
+    stored = meta_get(conn, ARCHIVE_ORDER_CENTER_KEY)
+    unranked = conn.execute(
+        "SELECT COUNT(*) FROM episodes WHERE is_new_upload=0 AND status<>?"
+        " AND archive_order IS NULL", (ST_PUBLISHED,)).fetchone()[0]
+    if stored == str(center) and not unranked:
+        return 0
+    return assign_center_out_archive_order(conn, center)
 
 
 RUNTIME_CREDIT_KEY = "runtime_credit_seconds_v1"
@@ -3552,7 +3683,7 @@ def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
                           min_count: int, max_count: int,
                           dependencies: Optional[Dict[int, set]] = None
                           ) -> List[sqlite3.Row]:
-    """Choose a close duration match while always advancing the first row."""
+    """Consume the frozen archive sequence until its runtime target is met."""
     if target_seconds <= 0 and min_count <= 0:
         return []
     candidates = [r for r in rows if float(r["duration_s"] or 0) > 0]
@@ -3560,46 +3691,23 @@ def choose_duration_batch(rows: List[sqlite3.Row], target_seconds: float,
         return []
     max_count = max(min_count, max_count)
     dependencies = dependencies or {}
-    if dependencies.get(int(candidates[0]["pageid"])):
-        return []
     target = max(0, int(round(target_seconds)))
-    first_total = int(round(float(candidates[0]["duration_s"])))
-    # (count, sum capped at target) -> (actual sum, tuple of row indexes).
-    states: Dict[Tuple[int, int], Tuple[int, Tuple[int, ...]]] = {
-        (1, min(first_total, target)): (first_total, (0,))}
-    for idx, row in enumerate(candidates[1:], start=1):
+    chosen: List[sqlite3.Row] = []
+    chosen_ids = set()
+    actual = 0
+    for row in candidates:
+        if len(chosen) >= max_count:
+            break
         duration = int(round(float(row["duration_s"])))
         required = dependencies.get(int(row["pageid"]), set())
-        additions: Dict[Tuple[int, int], Tuple[int, Tuple[int, ...]]] = {}
-        for (count, _), (actual, indexes) in list(states.items()):
-            if count >= max_count:
-                continue
-            if required and not required.issubset(
-                    {int(candidates[i]["pageid"]) for i in indexes}):
-                continue
-            new_actual = actual + duration
-            key = (count + 1, min(new_actual, target))
-            value = (new_actual, indexes + (idx,))
-            previous = additions.get(key) or states.get(key)
-            if previous is None or value < previous:
-                additions[key] = value
-        for key, value in additions.items():
-            previous = states.get(key)
-            if previous is None or value < previous:
-                states[key] = value
-
-    valid = [(actual, indexes) for (count, _), (actual, indexes) in states.items()
-             if count >= min_count]
-    if not valid:
-        return []
-    meeting = [(actual, indexes) for actual, indexes in valid if actual >= target]
-    if meeting:
-        _, chosen = min(meeting, key=lambda item: (
-            item[0] - target, len(item[1]), item[1]))
-    else:
-        _, chosen = min(valid, key=lambda item: (
-            -item[0], len(item[1]), item[1]))
-    return [candidates[i] for i in chosen]
+        if required and not required.issubset(chosen_ids):
+            break
+        chosen.append(row)
+        chosen_ids.add(int(row["pageid"]))
+        actual += duration
+        if len(chosen) >= min_count and actual >= target:
+            break
+    return chosen if len(chosen) >= min_count else []
 
 
 def repair_recent_published(cfg: Config, session: requests.Session,
@@ -5224,6 +5332,9 @@ def cmd_status(cfg: Config) -> int:
     print("  runtime target: %d minutes/day in %s; archive batch min %d, cap %d"
           % (cfg.target_minutes_per_day, cfg.accounting_timezone_name,
              cfg.min_episodes_per_day, cfg.max_archive_per_day))
+    if cfg.archive_duration_center_seconds:
+        print("  archive order: frozen center-out at %s; below/above alternation"
+              % hms(cfg.archive_duration_center_seconds))
     if cfg.archive_review_min_seconds:
         print("  archive duration review: under %s held as they reach the queue;"
               " new uploads exempt" % hms(cfg.archive_review_min_seconds))
@@ -5264,7 +5375,7 @@ def cmd_status(cfg: Config) -> int:
     series_count = len({item["key"] for item in series_info.values()})
     print("  multipart sequencing: %d series, %d recording(s) kept in order" % (
         series_count, len(series_info)))
-    print("\n  next 5 in the drip:")
+    print("\n  next 5 in the archive sequence:")
     for row in prepared_archive_preview_rows(cfg, conn)[:5]:
         value = row["duration_s"] or row["source_duration_s"]
         duration = " (%s)" % hms(float(value)) if value else ""
@@ -5323,7 +5434,8 @@ def _selftest_config(tmp: str) -> "Config":
             "[pipeline]\ntarget_minutes_per_day = 30\n"
             "accounting_timezone = America/Denver\n"
             "min_episodes_per_day = 1\nmax_archive_per_day = 12\n"
-            "selection_pool = 40\narchive_review_min_seconds = 90\n"
+            "selection_pool = 40\narchive_duration_center_seconds = 0\n"
+            "archive_review_min_seconds = 90\n"
             "prepare_min_free_gb = 1\n"
             "[content]\nscan_recorded_revision = false\n"
             "scan_commons_metadata = false\nscan_parent_categories = false\n"
@@ -5770,8 +5882,8 @@ def cmd_selftest() -> int:
                     (ST_PREPARED, duration, REVIEW_AUTO_CLEAN, pid))
         rows = prepared_archive_rows(cfg, conn)
         chosen = choose_duration_batch(rows, 1800, 1, 12)
-        ensure([row["pageid"] for row in chosen] == [2, 1, 3],
-               "duration matcher hits target while advancing first row")
+        ensure([row["pageid"] for row in chosen] == [2, 4, 1],
+               "sequential batch stops after crossing the runtime target")
         with conn:
             conn.execute("UPDATE episodes SET duration_s=2400 WHERE pageid=2")
         chosen = choose_duration_batch(prepared_archive_rows(cfg, conn), 1800, 1, 12)
@@ -6418,8 +6530,8 @@ def cmd_selftest() -> int:
         rows = prepared_archive_rows(cfg, conn)
         chosen = choose_duration_batch(
             rows, 600, 1, 12, multipart_batch_dependencies(conn, rows))
-        ensure([row["pageid"] for row in chosen] == [201, 204],
-               "duration matching cannot skip from part 1 to part 3")
+        ensure([row["pageid"] for row in chosen] == [201, 202],
+               "sequential selection keeps the next multipart part contiguous")
         with conn:
             conn.execute("UPDATE episodes SET content_review='' WHERE pageid=201")
         ready = prepared_archive_rows(cfg, conn)
@@ -6437,6 +6549,62 @@ def cmd_selftest() -> int:
         ensure([row["pageid"] for row in preview]
                == [204, 205, 206],
                "a held first part also holds its continuations")
+        conn.close()
+
+    def t_center_out_archive_ordering():
+        order_tmp = os.path.join(tmp, "center-out-ordering")
+        os.makedirs(order_tmp, exist_ok=True)
+        cfg = _selftest_config(order_tmp)
+        cfg.ensure_dirs()
+        conn = db_connect(cfg)
+        episodes = (
+            (401, "Center left near", 890.0, False),
+            (402, "Center right near", 910.0, False),
+            (403, "Center left far", 600.0, False),
+            (404, "Center right far", 1200.0, False),
+            (405, "Combined work-pt1", 400.0, False),
+            (406, "Combined work-pt2", 450.0, False),
+            (407, "Ongoing work-pt1", 300.0, True),
+            (408, "Ongoing work-pt2", 400.0, False),
+        )
+        for pid, title, duration, published in episodes:
+            _fake_episode(
+                conn, cfg, pid, title, published=published,
+                with_file=False, rank=float(pid))
+            if not published:
+                with conn:
+                    conn.execute(
+                        "UPDATE episodes SET status=?,duration_s=?,"
+                        " source_duration_s=?,content_review=? WHERE pageid=?",
+                        (ST_PREPARED, duration, duration,
+                         REVIEW_AUTO_CLEAN, pid))
+            else:
+                with conn:
+                    conn.execute(
+                        "UPDATE episodes SET duration_s=?,source_duration_s=?"
+                        " WHERE pageid=?", (duration, duration, pid))
+        ensure(assign_center_out_archive_order(conn, 900) == 7,
+               "center-out migration ranks every remaining archive recording")
+        rows = prepared_archive_rows(cfg, conn)
+        ensure([row["pageid"] for row in rows] ==
+               [408, 401, 402, 405, 406, 404, 403],
+               "ongoing series leads, then works alternate left/right"
+               " with multipart members contiguous")
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,published_at=? WHERE pageid=?",
+                (ST_PUBLISHED, iso(utcnow()), 408))
+        rows = prepared_archive_rows(cfg, conn)
+        chosen = choose_duration_batch(
+            rows, 1800, 1, 12, multipart_batch_dependencies(conn, rows))
+        ensure([row["pageid"] for row in chosen] == [401, 402],
+               "nearest below/above pair crosses the daily runtime target")
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,published_at=? WHERE pageid=?",
+                (ST_PUBLISHED, iso(utcnow()), 401))
+        ensure(prepared_archive_rows(cfg, conn)[0]["pageid"] == 402,
+               "the next day resumes on the right instead of resetting left")
         conn.close()
 
     def t_archive_duration_review():
@@ -6543,6 +6711,7 @@ def cmd_selftest() -> int:
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
     check("multipart archive sequencing", t_multipart_ordering)
+    check("frozen center-out archive ordering", t_center_out_archive_ordering)
     check("archive duration review gate", t_archive_duration_review)
     check("persistent runtime credit ledger", t_runtime_credit_ledger)
     check("content review gate", t_content_review_gate)
