@@ -108,7 +108,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.10.0"
+VERSION = "2.10.1"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -615,16 +615,7 @@ def episode_title_choice(conn: sqlite3.Connection, pageid: int,
         base_title = series_title or base_title
         return ("%s (Part %s of %d)" %
                 (base_title, series["part"], series["total"]), True)
-
-    episode_title = base_title
-    clash = conn.execute(
-        "SELECT COUNT(*) AS n FROM episodes WHERE episode_title=? AND pageid<>?",
-        (episode_title, pageid)).fetchone()["n"]
-    if clash:
-        fb = fallback_title(commons_title)
-        episode_title = "%s (%s)" % (
-            base_title, fb if fb != base_title else str(pageid))
-    return episode_title, False
+    return base_title, False
 
 
 def choose_episode_title(conn: sqlite3.Connection, pageid: int,
@@ -657,6 +648,29 @@ def normalize_multipart_episode_titles(conn: sqlite3.Connection) -> int:
             conn.executemany(
                 "UPDATE episodes SET episode_title=? WHERE pageid=?", updates)
         log.info("labeled %d multipart episode title(s)", len(updates))
+    return len(updates)
+
+
+def normalize_canonical_episode_titles(conn: sqlite3.Connection) -> int:
+    """Use canonical article titles even when another recording shares one."""
+    rows = conn.execute(
+        "SELECT pageid,commons_title,article_title,episode_title,drip_rank,"
+        " first_upload_ts FROM episodes").fetchall()
+    info = multipart_series_info(rows)
+    updates = []
+    for row in rows:
+        if info.get(int(row["pageid"])) or not (
+                row["article_title"] or "").strip():
+            continue
+        desired = normalize_episode_title(row["article_title"])
+        if row["episode_title"] != desired:
+            updates.append((desired, row["pageid"]))
+    if updates:
+        with conn:
+            conn.executemany(
+                "UPDATE episodes SET episode_title=? WHERE pageid=?", updates)
+        log.info("normalized %d episode title(s) to their canonical article",
+                 len(updates))
     return len(updates)
 
 
@@ -1195,6 +1209,7 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
     normalize_stored_episode_titles(conn)
     normalize_stored_reader_credits(conn)
     normalize_multipart_episode_titles(conn)
+    normalize_canonical_episode_titles(conn)
     ensure_center_out_archive_order(cfg, conn)
     return conn
 
@@ -6549,6 +6564,27 @@ def cmd_selftest() -> int:
         ensure([row["pageid"] for row in preview]
                == [204, 205, 206],
                "a held first part also holds its continuations")
+        _fake_episode(conn, cfg, 207, "First reading", published=False,
+                      with_file=False, rank=0.95)
+        _fake_episode(conn, cfg, 208, "Second reading", published=False,
+                      with_file=False, rank=0.96)
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET article_title='Shared Article',"
+                " episode_title='Shared Article' WHERE pageid=207")
+            conn.execute(
+                "UPDATE episodes SET article_title='Shared Article',"
+                " episode_title='Shared Article (Second reading)'"
+                " WHERE pageid=208")
+        ensure(choose_episode_title(
+            conn, 208, "Shared Article", "File:Second reading.ogg")
+            == "Shared Article",
+            "duplicate article recordings may share a canonical title")
+        ensure(normalize_canonical_episode_titles(conn) == 1
+               and conn.execute(
+                   "SELECT episode_title FROM episodes WHERE pageid=208"
+               ).fetchone()[0] == "Shared Article",
+               "legacy filename collision suffixes are removed")
         conn.close()
 
     def t_center_out_archive_ordering():
