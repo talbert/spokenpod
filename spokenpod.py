@@ -102,13 +102,13 @@ except ImportError:  # pragma: no cover
     raise
 
 try:
-    from mutagen.id3 import (APIC, CHAP, CTOC, ID3, TALB, TIT2, CTOCFlags,
-                             ID3NoHeaderError)
+    from mutagen.id3 import (APIC, CHAP, CTOC, ID3, TALB, TCON, TIT2, TPE1,
+                             TPE2, CTOCFlags, ID3NoHeaderError)
     HAVE_MUTAGEN = True
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.10.1"
+VERSION = "2.11.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -3340,6 +3340,8 @@ def transcode(cfg: Config, pageid: int, title: str, artist: str,
             "-metadata", "title=" + title,
             "-metadata", "artist=" + artist,
             "-metadata", "album=" + cfg.title,
+            "-metadata", "album_artist=" + cfg.author,
+            "-metadata", "genre=Podcast",
             part]
     # CWE-78: list form, no shell; title/artist are data, not code.
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=cfg.ffmpeg_timeout)
@@ -3380,23 +3382,51 @@ def build_chapter_list(cfg: Config, row: sqlite3.Row) -> List[Dict[str, Any]]:
     return out
 
 
+def _set_id3_core_frames(cfg: Config, tags: ID3, row: sqlite3.Row) -> None:
+    """Replace listener-facing text frames with current catalog metadata."""
+    values = (
+        ("TIT2", TIT2, row["episode_title"] or row["commons_title"]),
+        ("TPE1", TPE1, row["artist"] or "Wikipedia volunteer"),
+        ("TALB", TALB, cfg.title),
+        ("TPE2", TPE2, cfg.author),
+        ("TCON", TCON, "Podcast"),
+    )
+    for frame_id, frame_type, value in values:
+        tags.delall(frame_id)
+        tags.add(frame_type(encoding=3, text=[value]))
+
+
+def refresh_id3_core_tags(cfg: Config, path: str, row: sqlite3.Row) -> None:
+    """Refresh scrobbler-facing ID3 frames while preserving audio and artwork."""
+    try:
+        tags = ID3(path)
+    except ID3NoHeaderError:
+        tags = ID3()
+    _set_id3_core_frames(cfg, tags, row)
+    tags.save(path, v2_version=3)
+
+
 def embed_id3_chapters(cfg: Config, path: str, row: sqlite3.Row) -> None:
-    """Write CTOC/CHAP frames with per-chapter APIC images plus a front-cover
-    APIC. Apple Podcasts, Overcast, and Pocket Casts display these while
-    playing. Never fails the episode: tagging is decoration."""
-    if not (HAVE_MUTAGEN and cfg.embed_id3):
+    """Refresh core ID3 metadata and optionally embed chapter images.
+
+    Apple Podcasts, Overcast, and Pocket Casts display the chapter frames while
+    playing. Never fails the episode: tagging is decoration.
+    """
+    if not HAVE_MUTAGEN:
         return
     try:
-        chapters = build_chapter_list(cfg, row)
         try:
             tags = ID3(path)
         except ID3NoHeaderError:
             tags = ID3()
+        _set_id3_core_frames(cfg, tags, row)
+        if not cfg.embed_id3:
+            tags.save(path, v2_version=3)
+            return
+        chapters = build_chapter_list(cfg, row)
         tags.delall("CHAP")
         tags.delall("CTOC")
         tags.delall("APIC")
-        tags.delall("TALB")
-        tags.add(TALB(encoding=3, text=[cfg.title]))
         art_path = os.path.join(cfg.ep_art_dir, "%d.jpg" % row["pageid"])
         if row["has_art"] and os.path.isfile(art_path):
             with open(art_path, "rb") as fh:
@@ -4945,6 +4975,61 @@ def cmd_rebuild(cfg: Config) -> int:
     return 0
 
 
+def cmd_retag(cfg: Config) -> int:
+    """Refresh ID3 text frames in every prepared and published MP3."""
+    cfg.ensure_dirs()
+    lock = acquire_lock(cfg)  # noqa: F841 (held until exit)
+    prepare_lock = acquire_file_lock(cfg.prepare_lock_path)  # noqa: F841
+    if not HAVE_MUTAGEN:
+        raise FatalError("python3-mutagen is required to refresh ID3 tags")
+    conn = db_connect(cfg)
+    rows = conn.execute(
+        "SELECT * FROM episodes WHERE mp3_file IS NOT NULL"
+        " ORDER BY CASE WHEN status=? THEN 1 ELSE 0 END, pageid",
+        (ST_PUBLISHED,)).fetchall()
+    updated = 0
+    missing = 0
+    failed = 0
+    for row in rows:
+        staged, public = _media_paths(cfg, row)
+        path = public if row["status"] == ST_PUBLISHED else staged
+        if not os.path.isfile(path):
+            alternate = staged if path == public else public
+            path = alternate if os.path.isfile(alternate) else path
+        if not os.path.isfile(path):
+            missing += 1
+            log.warning("ID3 retag skipped missing file for episode %d", row["pageid"])
+            continue
+        tmp = ""
+        try:
+            if row["status"] == ST_PUBLISHED:
+                tmp = path + ".retag"
+                shutil.copy2(path, tmp)
+                refresh_id3_core_tags(cfg, tmp, row)
+                os.replace(tmp, path)
+            else:
+                refresh_id3_core_tags(cfg, path, row)
+            size = os.path.getsize(path)
+            with conn:
+                conn.execute(
+                    "UPDATE episodes SET mp3_bytes=? WHERE pageid=?",
+                    (size, row["pageid"]))
+            updated += 1
+            if updated % 250 == 0:
+                log.info("refreshed ID3 metadata in %d MP3s", updated)
+        except (OSError, ValueError) as exc:
+            failed += 1
+            log.warning("ID3 retag failed for episode %d: %s", row["pageid"], exc)
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+    render_feed(cfg, conn)
+    render_site(cfg, conn)
+    log.info("ID3 retag complete: %d updated, %d missing, %d failed",
+             updated, missing, failed)
+    return 1 if failed or missing else 0
+
+
 def _review_flags(row: sqlite3.Row) -> List[str]:
     try:
         return list(json.loads(row["content_flags_json"] or "[]"))
@@ -6194,6 +6279,18 @@ def cmd_selftest() -> int:
         ensure(1.5 <= dur <= 3.5, "duration ~2s, got %.2f" % dur)
         ensure(size > 1000, "mp3 non-trivial")
         ensure(re.fullmatch(r"4242-[a-z0-9-]+\.mp3", fname), "hostile title sanitized")
+        if HAVE_MUTAGEN:
+            tags = ID3(os.path.join(cfg.prepared_audio_dir, fname))
+            ensure(str(tags.get("TIT2")) == "Tone; `$(echo pwned)` — test",
+                   "prepared MP3 carries its episode title")
+            ensure(str(tags.get("TPE1")) == "Reader",
+                   "prepared MP3 carries its reader")
+            ensure(str(tags.get("TALB")) == cfg.title,
+                   "prepared MP3 carries the show title")
+            ensure(str(tags.get("TPE2")) == cfg.author,
+                   "prepared MP3 carries the project album artist")
+            ensure(str(tags.get("TCON")) == "Podcast",
+                   "prepared MP3 identifies the genre")
         cfg_holder["tone_mp3"] = os.path.join(cfg.prepared_audio_dir, fname)
 
     def _dims(path: str) -> Tuple[int, int]:
@@ -6254,9 +6351,9 @@ def cmd_selftest() -> int:
         with conn:
             conn.execute(
                 "INSERT INTO episodes (pageid, commons_title, drip_rank, status,"
-                " episode_title, images_json, has_art, duration_s,"
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (4242, "File:Tone.ogg", 0.5, ST_DISCOVERED, "Tone",
+                " episode_title, artist, images_json, has_art, duration_s,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (4242, "File:Tone.ogg", 0.5, ST_DISCOVERED, "Tone", "New Reader",
                  conn.execute("SELECT images_json FROM episodes WHERE pageid=301"
                               ).fetchone()["images_json"],
                  0, 2.0, iso(utcnow()), iso(utcnow())))
@@ -6269,6 +6366,14 @@ def cmd_selftest() -> int:
         ensure(tags.get("TALB") is not None
                and str(tags.get("TALB")) == cfg.title,
                "publication refreshes the prepared MP3 album title")
+        ensure(str(tags.get("TIT2")) == "Tone",
+               "publication refreshes the prepared MP3 episode title")
+        ensure(str(tags.get("TPE1")) == "New Reader",
+               "publication refreshes the prepared MP3 reader")
+        ensure(str(tags.get("TPE2")) == cfg.author,
+               "publication writes the project album artist")
+        ensure(str(tags.get("TCON")) == "Podcast",
+               "publication identifies the MP3 genre")
         ensure(any(f.FrameID == "APIC" for f in chaps[0].sub_frames.values()),
                "chapter carries an image")
 
@@ -6809,6 +6914,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("refresh", "scan + publish new uploads only + render everything"),
             ("run", "refresh + publish one scheduled archive batch"),
             ("rebuild", "re-render chapters/feed/site/episodes.json from the DB"),
+            ("retag", "refresh ID3 metadata in prepared and published MP3s"),
             ("status", "show catalog counts and the upcoming drip"),
             ("selftest", "offline smoke test (no network, uses a temp dir)")]:
         sub.add_parser(name, help=hlp)
@@ -6882,7 +6988,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_association(cfg, args.association_action)
         return {"init": cmd_init, "scan": cmd_scan, "refresh": cmd_refresh,
                 "inventory": cmd_inventory, "run": cmd_run,
-                "rebuild": cmd_rebuild, "status": cmd_status}[args.command](cfg)
+                "rebuild": cmd_rebuild, "retag": cmd_retag,
+                "status": cmd_status}[args.command](cfg)
     except FatalError as exc:
         log.error("%s", exc)
         return 2
