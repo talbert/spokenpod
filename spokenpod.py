@@ -108,7 +108,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.11.0"
+VERSION = "2.11.1"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -274,6 +274,16 @@ _LEGACY_WIKIPEDIA_CREDIT_RE = re.compile(
     r"(.+?)\s+at\s+(?:the\s+)?(?:[a-z][a-z -]*\s+wikipedia|"
     r"[a-z][a-z0-9-]*(?:\.wikipedia(?:\.org)?)?)\s*\.?\s*$",
     re.IGNORECASE)
+_USER_PAGE_URL_RE = re.compile(
+    r"https?://(?:[a-z][a-z0-9-]*\.)?(?:wikipedia|wikimedia)\.org/"
+    r"wiki/User:([^?#]+)", re.IGNORECASE)
+_USER_NAMESPACE_RE = re.compile(
+    r"^(?:(?:w:)?[a-z][a-z0-9-]*:)?(?:w:)?user:\s*", re.IGNORECASE)
+_READER_CONTROL_SUFFIX_RE = re.compile(
+    r"\s*\(\s*(?:talk|contribs?|uploads?)(?:\s*[·•]\s*"
+    r"(?:talk|contribs?|uploads?))*\s*\).*$", re.IGNORECASE)
+_TRANSWIKI_TAIL_RE = re.compile(
+    r"\s*,?\s*transwiki\s+approved\s+by\s*:.*$", re.IGNORECASE)
 
 
 def strip_html(text: str, max_len: int = 300) -> str:
@@ -281,6 +291,35 @@ def strip_html(text: str, max_len: int = 300) -> str:
     plain = html.unescape(_TAG_RE.sub(" ", text or ""))
     plain = re.sub(r"\s+", " ", plain).strip()
     return plain[:max_len].strip()
+
+
+def normalize_reader_name(text: str) -> str:
+    """Remove unmistakable Wikimedia user-page syntax from a reader credit."""
+    value = strip_html(text)
+    value = _TRANSWIKI_TAIL_RE.sub("", value).strip()
+
+    url_match = _USER_PAGE_URL_RE.fullmatch(value)
+    if url_match:
+        value = unquote(url_match.group(1)).replace("_", " ")
+
+    # Commons transfers contain both valid and malformed wikilinks. For a
+    # reader field, the display half after the last pipe is the useful part.
+    wiki_markup = value.startswith("[[") or value.endswith("]]" ) or "|" in value
+    if wiki_markup:
+        value = value.strip().strip("[]")
+    if "|" in value:
+        value = value.rsplit("|", 1)[1].strip().strip("[]")
+
+    previous = None
+    while value != previous:
+        previous = value
+        value = _USER_NAMESPACE_RE.sub("", value).strip()
+    value = re.sub(r"^SpeakThings:\s*", "", value, flags=re.IGNORECASE)
+    value = _READER_CONTROL_SUFFIX_RE.sub("", value).strip()
+    if value.endswith(")") and "(" not in value:
+        value = value[:-1].rstrip()
+    value = re.sub(r"\s+", " ", value).strip()
+    return value
 
 
 def reader_from_artist(text: str) -> str:
@@ -297,23 +336,25 @@ def reader_from_artist(text: str) -> str:
         plain = strip_html(part)
         match = _SPEAKER_LABEL_RE.search(plain)
         if match:
-            reader = _ARTICLE_AUTHORS_RE.sub("", match.group(1)).strip()
+            reader = normalize_reader_name(
+                _ARTICLE_AUTHORS_RE.sub("", match.group(1)))
             if reader:
                 return reader
 
     plain = strip_html(raw)
     match = _SPEAKER_LABEL_RE.search(plain)
     if match:
-        reader = _ARTICLE_AUTHORS_RE.sub("", match.group(1)).strip()
+        reader = normalize_reader_name(
+            _ARTICLE_AUTHORS_RE.sub("", match.group(1)))
         if reader:
             return reader
     match = _LEGACY_UPLOADER_RE.fullmatch(plain)
     if match:
-        return match.group(1).strip()
+        return normalize_reader_name(match.group(1))
     match = _LEGACY_WIKIPEDIA_CREDIT_RE.fullmatch(plain)
     if match:
-        return match.group(1).strip()
-    return plain
+        return normalize_reader_name(match.group(1))
+    return normalize_reader_name(plain)
 
 
 def truncate(text: str, limit: int) -> str:
@@ -5642,6 +5683,31 @@ def cmd_selftest() -> int:
             "The original uploader was Xhienne at French Wikipedia .")
                == "Xhienne",
                "legacy non-English Wikipedia transfer yields only the user")
+        ensure(reader_from_artist("en:User:UltraCobson") == "UltraCobson",
+               "language-prefixed user namespace is removed")
+        ensure(reader_from_artist("w:en:User:Babij") == "Babij",
+               "interwiki user namespace is removed")
+        ensure(reader_from_artist("User:LauraHale") == "LauraHale",
+               "plain user namespace is removed")
+        ensure(reader_from_artist(
+            "https://en.wikipedia.org/wiki/User:Dylan_Smithson")
+               == "Dylan Smithson", "Wikipedia user-page URL is normalized")
+        ensure(reader_from_artist(
+            "https://commons.wikimedia.org/wiki/User:TahnDom%C3%ADn")
+               == "TahnDomín", "Commons user-page URL is decoded")
+        ensure(reader_from_artist(
+            "[[User: User:Akaase | User:Akaase ]]") == "Akaase",
+               "legacy wikilink display name is normalized")
+        ensure(reader_from_artist("Alexkillby ( talk )") == "Alexkillby",
+               "talk control suffix is removed")
+        ensure(reader_from_artist("Rubýñ ( talk · contribs )") == "Rubýñ",
+               "talk and contribution controls are removed")
+        ensure(reader_from_artist(
+            "w:en:User:NicholasTurnbull, Transwiki approved by: "
+            "w:en:User:Dmcdevit") == "NicholasTurnbull",
+               "transwiki approval tail is not treated as a second reader")
+        ensure(reader_from_artist("User:SpeakThings:Mellerbeck") == "Mellerbeck",
+               "SpeakThings wrapper is removed")
         ensure(reader_from_artist("<a href='x'>Jane &amp; Joe</a>") == "Jane & Joe",
                "ordinary Commons Artist credit is preserved")
         ensure(fallback_title("File:En-Elizabeth Needham-article.oga")
