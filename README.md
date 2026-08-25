@@ -197,11 +197,15 @@ file description. Commons `globalusage` remains useful backlink evidence. If
 those do not settle the association, Wikidata property P989 is accepted only
 when the exact audio file maps to one item with one English Wikipedia sitelink;
 a filename-derived candidate remains available and must resolve through the
-English Wikipedia API. Conflicting evidence is stored, shown in the admin
-console, and held for a human decision rather than silently changing what will
-publish. Publication rechecks the association and exact recorded revision, so
-privately prepared audio does not rely on years-old link metadata before its
-article imagery is generated and embedded.
+English Wikipedia API. The hand-maintained `Wikipedia:Spoken_articles` index is
+the final supplementary source: an exact filename match can fill a remaining
+gap, while any disagreement with stronger evidence is held for review. It never
+replaces Commons, Wikidata, or a verified filename association. Conflicting
+evidence is stored, shown in the admin console, and held for a human decision
+rather than silently changing what will publish. Publication rechecks the
+association and exact recorded revision, so privately prepared audio does not
+rely on years-old link metadata before its article imagery is generated and
+embedded.
 For the next 30 days, refresh jobs also revisit at most two recently published
 episodes whose article or recorded revision is still missing, with a 24-hour
 per-episode retry interval. A successful late repair regenerates site, feed,

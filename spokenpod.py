@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spokenpod 2.12 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+spokenpod 2.13 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
 into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
 with search, per-episode article imagery, and optional community votes/comments.
 
@@ -18,8 +18,9 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
               number of minutes per accounting-timezone day; archive works
               follow a frozen center-out duration order
     enrich    imageinfo (url/sha1/license/reader) + explicit Commons article
-              metadata, globalusage, unambiguous Wikidata P989, or a verified
-              filename fallback -> article; exact oldid/date when supplied,
+              metadata, globalusage, unambiguous Wikidata P989, a verified
+              filename fallback, or the supplementary hand-maintained Spoken
+              Articles index -> article; exact oldid/date when supplied,
               otherwise the best upload-time revision proxy; that revision's
               images (Commons-hosted only), resized and self-hosted
     fetch     download original from upload.wikimedia.org, verify SHA-1
@@ -110,7 +111,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.12.1"
+VERSION = "2.13.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -958,6 +959,8 @@ class Config:
         self.wikidata_sparql = get(
             "source", "wikidata_sparql",
             "https://query.wikidata.org/sparql")
+        self.spoken_articles_page = get(
+            "source", "spoken_articles_page", "")
 
         # [pipeline]
         self.target_minutes_per_day = getint(
@@ -2311,6 +2314,112 @@ SELECT ?item ?audio ?article ?recordingDate ?datePrecision WHERE {
     return catalog
 
 
+_SPOKEN_ARTICLES_FILE_LINK = re.compile(
+    r"\[\[\s*:\s*File\s*:\s*(?P<file>[^\]|]+?)\s*\|"
+    r"\s*(?P<label>[^\]]*?)\s*\]\]", re.IGNORECASE)
+_SPOKEN_ARTICLES_HEADING = re.compile(
+    r"^(?P<marks>={2,6})\s*(?P<title>.*?)\s*(?P=marks)\s*$")
+_SPOKEN_ARTICLES_PART_LABEL = re.compile(
+    r"^\(?\s*(?:part|pt\.?|intro(?:duction)?)\b", re.IGNORECASE)
+
+
+def _spoken_articles_text(value: str) -> str:
+    """Conservatively reduce simple wikitext labels to an article candidate."""
+    text = html.unescape(value or "")
+    text = re.sub(r"<!--.*?-->", "", text)
+    for _ in range(4):
+        reduced = re.sub(r"\{\{[^{}]*\}\}", "", text)
+        if reduced == text:
+            break
+        text = reduced
+    text = re.sub(
+        r"\[\[\s*([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]",
+        lambda match: match.group(1), text)
+    text = text.replace("''", "")
+    text = strip_html(text)
+    text = re.sub(r"^[*#:;]+", "", text).strip(" \t-–—:;")
+    return normalize_episode_title(text)
+
+
+def parse_spoken_articles_catalog(
+        wikitext: str) -> Dict[str, List[Dict[str, str]]]:
+    """Map exact Commons filenames to article labels in the curated index.
+
+    Ordinary rows use the file link's label. Multipart rows put the article
+    before several ``(Part N)`` links, so each part inherits that leading text.
+    Ambiguous duplicate entries remain separate evidence for human review.
+    """
+    catalog: Dict[str, List[Dict[str, str]]] = {}
+    section = ""
+    for raw_line in (wikitext or "").splitlines():
+        heading = _SPOKEN_ARTICLES_HEADING.match(raw_line.strip())
+        if heading:
+            section = _spoken_articles_text(heading.group("title"))
+            continue
+        links = list(_SPOKEN_ARTICLES_FILE_LINK.finditer(raw_line))
+        if not links:
+            continue
+        lead = _spoken_articles_text(raw_line[:links[0].start()])
+        for link in links:
+            filename = normalize_episode_title(link.group("file"))
+            label = _spoken_articles_text(link.group("label"))
+            article = (lead if label and _SPOKEN_ARTICLES_PART_LABEL.match(label)
+                       else label)
+            if not filename or not article:
+                continue
+            key = article_key(filename)
+            candidate = {"article": article, "section": section}
+            existing = catalog.setdefault(key, [])
+            if not any(article_key(item["article"]) == article_key(article)
+                       for item in existing):
+                existing.append(candidate)
+    return catalog
+
+
+def spoken_articles_catalog(
+        cfg: Config, session: requests.Session
+        ) -> Optional[Dict[str, List[Dict[str, str]]]]:
+    """Fetch the hand-maintained enwiki index once per process.
+
+    This source is supplementary. An unavailable or malformed index must never
+    block Commons processing, and callers distinguish that from an empty match.
+    """
+    if not cfg.spoken_articles_page:
+        return None
+    cache_name = "_spokenpod_spoken_articles_catalog"
+    session_dict = getattr(session, "__dict__", None)
+    if isinstance(session_dict, dict) and cache_name in session_dict:
+        return session_dict[cache_name]
+    try:
+        data = api_get(session, cfg.enwiki_api, {
+            "action": "parse", "page": cfg.spoken_articles_page,
+            "prop": "wikitext", "redirects": "1"})
+        raw = (data.get("parse") or {}).get("wikitext", "")
+        if isinstance(raw, dict):
+            raw = raw.get("*", "")
+        if not isinstance(raw, str) or not raw.strip():
+            raise EpisodeError(
+                "Spoken Articles index returned no parseable wikitext")
+        catalog = parse_spoken_articles_catalog(raw)
+    except EpisodeError as exc:
+        log.warning("Spoken Articles index unavailable: %s", exc)
+        catalog = None
+    if isinstance(session_dict, dict):
+        session_dict[cache_name] = catalog
+    return catalog
+
+
+def spoken_articles_candidates(
+        cfg: Config, session: requests.Session, commons_title: str
+        ) -> Optional[List[Dict[str, str]]]:
+    catalog = spoken_articles_catalog(cfg, session)
+    if catalog is None:
+        return None
+    filename = re.sub(
+        r"^File:", "", commons_title or "", flags=re.IGNORECASE)
+    return list(catalog.get(article_key(filename), []))
+
+
 def _unique_titles(values: Iterable[Optional[str]]) -> List[str]:
     result: Dict[str, str] = {}
     for value in values:
@@ -2324,9 +2433,10 @@ def resolve_article_evidence(
         cfg: Config, session: requests.Session,
         commons_page: Dict[str, Any], commons_title: str,
         description_html: str = "", date_text: str = "",
-        wikidata: Optional[List[Dict[str, Any]]] = None
+        wikidata: Optional[List[Dict[str, Any]]] = None,
+        spoken_articles: Optional[List[Dict[str, str]]] = None
         ) -> Dict[str, Any]:
-    """Resolve article identity from explicit, linked, filename, and WD data."""
+    """Resolve identity from primary evidence plus the supplementary index."""
     commons = parse_commons_recording_metadata(
         description_html, date_text)
     explicit_title, explicit_url = verify_enwiki_article(
@@ -2350,6 +2460,26 @@ def resolve_article_evidence(
     wd_titles = _unique_titles(item.get("article") for item in wd_candidates)
     wd_unambiguous = len(wd_items) == 1 and len(wd_titles) == 1
     wd_title = wd_titles[0] if wd_unambiguous else None
+
+    index_candidates = (
+        spoken_articles_candidates(cfg, session, commons_title)
+        if spoken_articles is None else spoken_articles)
+    index_available = index_candidates is not None
+    index_candidates = index_candidates or []
+    verified_index: List[Dict[str, str]] = []
+    verified_index_urls: Dict[str, str] = {}
+    for item in index_candidates:
+        candidate, candidate_url = verify_enwiki_article(
+            cfg, session, item.get("article", ""))
+        if not candidate:
+            continue
+        key = article_key(candidate)
+        if key not in verified_index_urls:
+            verified_index.append({
+                "article": candidate, "section": item.get("section", "")})
+            verified_index_urls[key] = candidate_url or enwiki_article_url(candidate)
+    index_titles = _unique_titles(item.get("article") for item in verified_index)
+    index_title = index_titles[0] if len(index_titles) == 1 else None
     filename_title: Optional[str] = None
     filename_url: Optional[str] = None
     usage_disagrees_with_wd = bool(
@@ -2386,6 +2516,11 @@ def resolve_article_evidence(
     elif filename_title:
         selected_title, selected_url = filename_title, filename_url
         source = "filename"
+    elif index_title:
+        selected_title = index_title
+        selected_url = verified_index_urls.get(
+            article_key(index_title), enwiki_article_url(index_title))
+        source = "spoken-articles-index"
 
     issues: List[str] = []
     if commons["article_ambiguous"]:
@@ -2398,6 +2533,10 @@ def resolve_article_evidence(
                       ", ".join(usage_titles))
     if len(wd_items) > 1 or len(wd_titles) > 1:
         issues.append("Wikidata maps this audio to multiple items or articles")
+    if len(index_titles) > 1:
+        issues.append(
+            "Spoken Articles index maps this audio to multiple articles: " +
+            ", ".join(index_titles))
     if explicit_title and usage_titles and any(
             article_key(title) != article_key(explicit_title)
             for title in usage_titles):
@@ -2421,6 +2560,12 @@ def resolve_article_evidence(
         issues.append(
             "Wikidata article %s disagrees with filename-derived %s" %
             (wd_title, filename_title))
+    if (index_title and selected_title
+            and source != "spoken-articles-index"
+            and article_key(index_title) != article_key(selected_title)):
+        issues.append(
+            "Spoken Articles index article %s disagrees with selected %s" %
+            (index_title, selected_title))
 
     recorded_date = commons["recorded_date"]
     date_precision = commons["date_precision"]
@@ -2444,6 +2589,10 @@ def resolve_article_evidence(
         "filename": filename_title,
         "wikidata": wd_candidates,
         "wikidata_available": wd_available,
+        "spoken_articles": {
+            "available": index_available,
+            "page": cfg.spoken_articles_page,
+            "candidates": verified_index},
         "issues": issues,
     }
     return {
@@ -2463,7 +2612,8 @@ def resolve_article(cfg: Config, session: requests.Session,
                     commons_title: str) -> Tuple[Optional[str], Optional[str]]:
     """Compatibility wrapper for callers that need only current article data."""
     result = resolve_article_evidence(
-        cfg, session, commons_page, commons_title, wikidata=[])
+        cfg, session, commons_page, commons_title,
+        wikidata=[], spoken_articles=[])
     return result["article"], result["url"]
 
 
@@ -6296,6 +6446,68 @@ def cmd_selftest() -> int:
         finally:
             globals()["api_get"] = original_api_get
 
+    def t_spoken_articles_index():
+        sample = """
+== Geography ==
+* {{icon|FA}} [[:File:En-Minneapolis.ogg|Minneapolis]] (2005)
+* {{icon|FA}} Manchester [[:File:Manchester (Part 1).ogg|(''Part 1'')]] [[:File:Manchester (Part 2).ogg|(''Part 2'')]] (2008)
+== Arts ==
+* [[:File:The Astronomer.ogg|''The Astronomer'' (Vermeer)]] (2019)
+"""
+        catalog = parse_spoken_articles_catalog(sample)
+        ensure(catalog[article_key("En-Minneapolis.ogg")][0] == {
+            "article": "Minneapolis", "section": "Geography"},
+            "ordinary index rows retain article and section")
+        ensure(catalog[article_key("Manchester (Part 1).ogg")][0]["article"]
+               == "Manchester"
+               and catalog[article_key("Manchester (Part 2).ogg")][0]["article"]
+               == "Manchester",
+               "multipart index rows inherit their leading article title")
+        ensure(catalog[article_key("The Astronomer.ogg")][0]["article"]
+               == "The Astronomer (Vermeer)",
+               "simple display formatting is removed from index labels")
+
+        cfg = cfg_holder["cfg"]
+        original_api_get = globals()["api_get"]
+
+        def fake_api_get(session, endpoint, params):
+            candidate = params.get("titles", "")
+            if candidate == "Opaque recording":
+                return {"query": {"pages": [{
+                    "ns": 0, "title": candidate, "missing": True}]}}
+            return {"query": {"pages": [{
+                "pageid": 123, "ns": 0, "title": candidate,
+                "fullurl": enwiki_article_url(candidate)}]}}
+
+        globals()["api_get"] = fake_api_get
+        try:
+            filled = resolve_article_evidence(
+                cfg, object(), {"globalusage": []},
+                "File:Opaque recording.ogg", wikidata=[],
+                spoken_articles=[{
+                    "article": "J. Robert Oppenheimer", "section": "People"}])
+            ensure(filled["article"] == "J. Robert Oppenheimer"
+                   and filled["source"] == "spoken-articles-index"
+                   and filled["audit"] == ASSOCIATION_CLEAN,
+                   "the index fills a gap only after primary fallbacks fail")
+
+            stronger = resolve_article_evidence(
+                cfg, object(), {"globalusage": [{
+                    "wiki": "en.wikipedia.org", "title": "Correct Article",
+                    "url": enwiki_article_url("Correct Article")}]},
+                "File:Anything.ogg", wikidata=[],
+                spoken_articles=[{
+                    "article": "Other Article", "section": "History"}])
+            ensure(stronger["article"] == "Correct Article"
+                   and stronger["source"] == "commons-globalusage",
+                   "the supplementary index never replaces stronger evidence")
+            ensure(stronger["audit"] == ASSOCIATION_NEEDS_REVIEW
+                   and any("Spoken Articles index" in issue
+                           for issue in stronger["issues"]),
+                   "an index disagreement is retained for human review")
+        finally:
+            globals()["api_get"] = original_api_get
+
     def t_layered_article_evidence():
         cfg = cfg_holder["cfg"]
         echidna = (
@@ -7427,6 +7639,7 @@ def cmd_selftest() -> int:
     check("deterministic content scanner + published audit",
           t_deterministic_content_scanner)
     check("article association fallback", t_article_resolution)
+    check("supplementary Spoken Articles index", t_spoken_articles_index)
     check("Commons/Wikidata layered article evidence",
           t_layered_article_evidence)
     check("publication article recheck", t_publish_article_recheck)
