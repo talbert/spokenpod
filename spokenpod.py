@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spokenpod 2.10 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+spokenpod 2.12 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
 into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
 with search, per-episode article imagery, and optional community votes/comments.
 
@@ -24,6 +24,8 @@ Pipeline (`prepare` is private; `run`/`refresh` publish):
               images (Commons-hosted only), resized and self-hosted
     fetch     download original from upload.wikimedia.org, verify SHA-1
     transcode ffmpeg -> normalized mono MP3; ID3 chapters with images (mutagen)
+    dedupe    local Chromaprint comparison suppresses verified format-shifted
+              copies of the same performance without using the AcoustID service
     publish   mark published; feed/site/chapters are pure functions of the DB
     repair    for 30 days, retry bounded missing article links without touching
               published MP3 bytes, GUIDs, dates, or enclosure URLs
@@ -35,7 +37,7 @@ degrades gracefully when it is absent.
 
 Design contracts (HDZ):
   * Episode status is one of {discovered, preparing, prepared, review,
-    excluded, published, error, gone}; `prepared` audio is private and
+    excluded, duplicate, published, error, gone}; `prepared` audio is private and
     `published` audio exists in the web directory with mp3_file/mp3_bytes/
     duration_s populated.
   * Archive publishing is idempotent: a persistent runtime balance is charged
@@ -108,7 +110,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.11.1"
+VERSION = "2.12.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -132,6 +134,14 @@ ST_ERROR = "error"
 ST_GONE = "gone"
 ST_REVIEW = "review"
 ST_EXCLUDED = "excluded"
+ST_DUPLICATE = "duplicate"
+
+FINGERPRINT_VERSION = "chromaprint-algorithm-2-120s-v1"
+FINGERPRINT_SECONDS = 120
+FINGERPRINT_MATCH_THRESHOLD = 0.95
+FINGERPRINT_DURATION_TOLERANCE = 1.0
+FINGERPRINT_MAX_ALIGN_OFFSET = 120
+FINGERPRINT_MAX_BIT_ERROR = 2
 
 REVIEW_AUTO_CLEAN = "auto-clean"
 REVIEW_PENDING = "pending"
@@ -614,7 +624,7 @@ def multipart_episode_context(
     catalog = []
     for row in conn.execute(
             "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts"
-            " FROM episodes").fetchall():
+            " FROM episodes WHERE status<>?", (ST_DUPLICATE,)).fetchall():
         if int(row["pageid"]) == pageid:
             current = dict(row)
             current["article_title"] = article_title
@@ -670,7 +680,8 @@ def normalize_multipart_episode_titles(conn: sqlite3.Connection) -> int:
     """Give every resolved member of an established series a part label."""
     rows = conn.execute(
         "SELECT pageid,commons_title,article_title,episode_title,drip_rank,"
-        " first_upload_ts FROM episodes").fetchall()
+        " first_upload_ts FROM episodes WHERE status<>?",
+        (ST_DUPLICATE,)).fetchall()
     info = multipart_series_info(rows)
     base_titles = multipart_series_base_titles(rows, info)
     updates = []
@@ -696,7 +707,8 @@ def normalize_canonical_episode_titles(conn: sqlite3.Connection) -> int:
     """Use canonical article titles even when another recording shares one."""
     rows = conn.execute(
         "SELECT pageid,commons_title,article_title,episode_title,drip_rank,"
-        " first_upload_ts FROM episodes").fetchall()
+        " first_upload_ts FROM episodes WHERE status<>?",
+        (ST_DUPLICATE,)).fetchall()
     info = multipart_series_info(rows)
     updates = []
     for row in rows:
@@ -720,7 +732,7 @@ def order_archive_rows(conn: sqlite3.Connection,
     values = list(rows)
     catalog = conn.execute(
         "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts"
-        " FROM episodes").fetchall()
+        " FROM episodes WHERE status<>?", (ST_DUPLICATE,)).fetchall()
     info = multipart_series_info(catalog)
 
     def key(row: sqlite3.Row) -> Tuple[Any, ...]:
@@ -742,7 +754,7 @@ def sequence_publishable_rows(conn: sqlite3.Connection,
     candidate_ids = {int(row["pageid"]) for row in values}
     catalog = conn.execute(
         "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts,status"
-        " FROM episodes").fetchall()
+        " FROM episodes WHERE status<>?", (ST_DUPLICATE,)).fetchall()
     info = multipart_series_info(catalog)
     members: Dict[str, List[sqlite3.Row]] = {}
     for row in catalog:
@@ -773,7 +785,7 @@ def multipart_batch_dependencies(conn: sqlite3.Connection,
     values = list(rows)
     catalog = conn.execute(
         "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts,status"
-        " FROM episodes").fetchall()
+        " FROM episodes WHERE status<>?", (ST_DUPLICATE,)).fetchall()
     info = multipart_series_info(catalog)
     dependencies: Dict[int, set] = {}
     for row in values:
@@ -805,7 +817,8 @@ def archive_review_durations(
     values = list(rows)
     catalog = conn.execute(
         "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts,"
-        " duration_s,source_duration_s FROM episodes").fetchall()
+        " duration_s,source_duration_s FROM episodes WHERE status<>?",
+        (ST_DUPLICATE,)).fetchall()
     info = multipart_series_info(catalog)
     totals: Dict[str, float] = {}
     incomplete = set()
@@ -1166,6 +1179,12 @@ CREATE TABLE IF NOT EXISTS episodes (
     reviewed_at     TEXT,
     -- output
     mp3_file        TEXT, mp3_bytes INTEGER, duration_s REAL,
+    audio_fingerprint TEXT,              -- raw Chromaprint integers as JSON
+    fingerprint_version TEXT,
+    duplicate_of    INTEGER,              -- canonical Commons pageid
+    duplicate_score REAL,
+    duplicate_reason TEXT,
+    duplicate_detected_at TEXT,
     prepared_at     TEXT, published_at TEXT,
     created_at      TEXT NOT NULL, updated_at TEXT NOT NULL
 );
@@ -1244,9 +1263,18 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
                        ("rev_source", "TEXT NOT NULL DEFAULT ''"),
                        ("recorded_date", "TEXT"),
                        ("recorded_date_precision", "INTEGER"),
-                       ("recorded_date_source", "TEXT NOT NULL DEFAULT ''")):
+                       ("recorded_date_source", "TEXT NOT NULL DEFAULT ''"),
+                       ("audio_fingerprint", "TEXT"),
+                       ("fingerprint_version", "TEXT"),
+                       ("duplicate_of", "INTEGER"),
+                       ("duplicate_score", "REAL"),
+                       ("duplicate_reason", "TEXT"),
+                       ("duplicate_detected_at", "TEXT")):
         if name not in columns:
             conn.execute("ALTER TABLE episodes ADD COLUMN %s %s" % (name, decl))
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_episodes_duplicate"
+        " ON episodes(duplicate_of)")
     normalize_stored_episode_titles(conn)
     normalize_stored_reader_credits(conn)
     normalize_multipart_episode_titles(conn)
@@ -1279,8 +1307,10 @@ def assign_center_out_archive_order(conn: sqlite3.Connection,
     """
     require(center_seconds > 0, "archive duration center is positive")
     catalog = conn.execute(
-        "SELECT * FROM episodes WHERE is_new_upload=0").fetchall()
-    remaining = [row for row in catalog if row["status"] != ST_PUBLISHED]
+        "SELECT * FROM episodes WHERE is_new_upload=0 AND status<>?",
+        (ST_DUPLICATE,)).fetchall()
+    remaining = [row for row in catalog
+                 if row["status"] not in (ST_PUBLISHED, ST_DUPLICATE)]
     series_info = multipart_series_info(catalog)
     full_series: Dict[str, List[sqlite3.Row]] = {}
     for row in catalog:
@@ -1361,7 +1391,8 @@ def assign_center_out_archive_order(conn: sqlite3.Connection,
     with conn:
         conn.execute(
             "UPDATE episodes SET archive_order=NULL"
-            " WHERE is_new_upload=0 AND status<>?", (ST_PUBLISHED,))
+            " WHERE is_new_upload=0 AND status NOT IN (?,?)",
+            (ST_PUBLISHED, ST_DUPLICATE))
         conn.executemany(
             "UPDATE episodes SET archive_order=? WHERE pageid=?", updates)
         conn.execute(
@@ -1381,8 +1412,9 @@ def ensure_center_out_archive_order(cfg: Config,
         return 0
     stored = meta_get(conn, ARCHIVE_ORDER_CENTER_KEY)
     unranked = conn.execute(
-        "SELECT COUNT(*) FROM episodes WHERE is_new_upload=0 AND status<>?"
-        " AND archive_order IS NULL", (ST_PUBLISHED,)).fetchone()[0]
+        "SELECT COUNT(*) FROM episodes WHERE is_new_upload=0"
+        " AND status NOT IN (?,?) AND archive_order IS NULL",
+        (ST_PUBLISHED, ST_DUPLICATE)).fetchone()[0]
     if stored == str(center) and not unranked:
         return 0
     return assign_center_out_archive_order(conn, center)
@@ -1412,8 +1444,9 @@ def published_today_metrics(cfg: Config, conn: sqlite3.Connection,
                             ) -> Tuple[int, float]:
     start, end = accounting_day_bounds(cfg, accounting_day(cfg, when))
     query = ("SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) seconds"
-             " FROM episodes WHERE published_at>=? AND published_at<?")
-    params: List[Any] = [start, end]
+             " FROM episodes WHERE status=? AND published_at>=?"
+             " AND published_at<?")
+    params: List[Any] = [ST_PUBLISHED, start, end]
     if is_new_upload is not None:
         query += " AND is_new_upload=?"
         params.append(int(is_new_upload))
@@ -1467,6 +1500,15 @@ def credit_published_runtime(conn: sqlite3.Connection, seconds: float) -> None:
     _write_runtime_credit(conn, balance + max(0.0, float(seconds)), through_day)
 
 
+def debit_removed_runtime(conn: sqlite3.Connection, seconds: float) -> None:
+    """Remove credit for an item withdrawn as a duplicate."""
+    state = runtime_credit_state(conn)
+    if state is None:
+        return
+    balance, through_day = state
+    _write_runtime_credit(conn, balance - max(0.0, float(seconds)), through_day)
+
+
 def runtime_credit_for_archive_run(
         cfg: Config, conn: sqlite3.Connection,
         when: Optional[datetime] = None) -> float:
@@ -1481,8 +1523,9 @@ def runtime_credit_for_archive_run(
     state = runtime_credit_state(conn)
     if state is None:
         rows = conn.execute(
-            "SELECT duration_s,published_at FROM episodes"
-            " WHERE published_at IS NOT NULL AND duration_s>0").fetchall()
+            "SELECT duration_s,published_at FROM episodes WHERE status=?"
+            " AND published_at IS NOT NULL AND duration_s>0",
+            (ST_PUBLISHED,)).fetchall()
         published_seconds = sum(float(row["duration_s"] or 0) for row in rows)
         days = [accounting_day(cfg, parse_iso(row["published_at"]))
                 for row in rows]
@@ -3508,6 +3551,246 @@ def _media_paths(cfg: Config, row: sqlite3.Row) -> Tuple[str, str]:
             os.path.join(cfg.audio_dir, fname))
 
 
+def find_fpcalc() -> Optional[str]:
+    """Find Chromaprint locally; no AcoustID network service is used."""
+    bundled = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)),
+        "vendor", "chromaprint", "usr", "bin", "fpcalc")
+    for candidate in (shutil.which("fpcalc"), bundled):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def generate_audio_fingerprint(path: str) -> List[int]:
+    """Return a bounded raw Chromaprint fingerprint for a local audio file."""
+    tool = find_fpcalc()
+    if not tool:
+        raise EpisodeError(
+            "fpcalc is unavailable (install libchromaprint-tools)")
+    proc = subprocess.run(
+        [tool, "-raw", "-json", "-algorithm", "2", "-length",
+         str(FINGERPRINT_SECONDS), path],
+        capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        raise EpisodeError("fpcalc failed: " + proc.stderr.strip()[:400])
+    try:
+        values = json.loads(proc.stdout)["fingerprint"]
+        require(isinstance(values, list) and len(values) >= 16,
+                "fpcalc returned a usable fingerprint")
+        return [int(value) & 0xffffffff for value in values]
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise EpisodeError("fpcalc returned malformed JSON") from exc
+
+
+def fingerprint_similarity(a: List[int], b: List[int]) -> float:
+    """Return alignment-tolerant Chromaprint similarity in the range 0..1.
+
+    This follows pyacoustid's local comparison method: count nearly identical
+    raw fingerprint words at nearby offsets and use the strongest alignment.
+    """
+    if not a or not b:
+        return 0.0
+    counts: Dict[int, int] = {}
+    for i, left in enumerate(a):
+        jbegin = max(0, i - FINGERPRINT_MAX_ALIGN_OFFSET)
+        jend = min(len(b), i + FINGERPRINT_MAX_ALIGN_OFFSET)
+        for j in range(jbegin, jend):
+            bit_error = bin((left ^ b[j]) & 0xffffffff).count("1")
+            if bit_error <= FINGERPRINT_MAX_BIT_ERROR:
+                offset = i - j
+                counts[offset] = counts.get(offset, 0) + 1
+    return max(counts.values(), default=0) / min(len(a), len(b))
+
+
+def _episode_media_path(cfg: Config, row: sqlite3.Row) -> Optional[str]:
+    staged, public = _media_paths(cfg, row)
+    for path in (public, staged):
+        if row["mp3_file"] and os.path.isfile(path):
+            return path
+    return None
+
+
+def episode_fingerprint(cfg: Config, conn: sqlite3.Connection,
+                        row: sqlite3.Row) -> List[int]:
+    if (row["fingerprint_version"] == FINGERPRINT_VERSION
+            and row["audio_fingerprint"]):
+        try:
+            values = json.loads(row["audio_fingerprint"])
+            if isinstance(values, list) and values:
+                return [int(value) & 0xffffffff for value in values]
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+    path = _episode_media_path(cfg, row)
+    require(bool(path), "audio exists before fingerprinting episode %d"
+            % row["pageid"])
+    values = generate_audio_fingerprint(path or "")
+    with conn:
+        conn.execute(
+            "UPDATE episodes SET audio_fingerprint=?,fingerprint_version=?,"
+            " updated_at=? WHERE pageid=?",
+            (json.dumps(values, separators=(",", ":")),
+             FINGERPRINT_VERSION, iso(utcnow()), row["pageid"]))
+    return values
+
+
+def _identity_key(value: Optional[str]) -> str:
+    value = unicodedata.normalize("NFKC", value or "")
+    return re.sub(r"\s+", " ", value.replace("_", " ").strip()).casefold()
+
+
+def _commons_stem(title: str) -> str:
+    title = re.sub(r"^File:", "", title or "", flags=re.I)
+    title = re.sub(r"\.(?:flac|wav|wave|ogg|oga|mp3|m4a)$", "", title,
+                   flags=re.I)
+    return _identity_key(title)
+
+
+def _commons_extension(title: str) -> str:
+    match = re.search(r"\.([A-Za-z0-9]+)$", title or "")
+    return match.group(1).lower() if match else ""
+
+
+def duplicate_evidence(left: sqlite3.Row,
+                       right: sqlite3.Row) -> Optional[str]:
+    """Require descriptive agreement before comparing audio fingerprints."""
+    left_duration = float(left["duration_s"] or 0)
+    right_duration = float(right["duration_s"] or 0)
+    if (not left_duration or not right_duration
+            or abs(left_duration - right_duration)
+            > FINGERPRINT_DURATION_TOLERANCE):
+        return None
+    if left["sha1"] and left["sha1"] == right["sha1"]:
+        return "identical Commons source hash and duration"
+    same_reader = bool(
+        _identity_key(left["artist"])
+        and _identity_key(left["artist"]) == _identity_key(right["artist"]))
+    same_stem = bool(
+        _commons_stem(left["commons_title"])
+        and _commons_stem(left["commons_title"])
+        == _commons_stem(right["commons_title"]))
+    different_formats = bool(
+        _commons_extension(left["commons_title"])
+        and _commons_extension(right["commons_title"])
+        and _commons_extension(left["commons_title"])
+        != _commons_extension(right["commons_title"]))
+    if same_stem and different_formats and same_reader:
+        return "same Commons filename stem, reader, duration, and different formats"
+    same_article = bool(
+        _identity_key(left["article_title"])
+        and _identity_key(left["article_title"])
+        == _identity_key(right["article_title"]))
+    same_date = bool(
+        left["recorded_date"] and right["recorded_date"]
+        and left["recorded_date"] == right["recorded_date"])
+    if same_article and same_reader and same_date:
+        return "same article, reader, recorded date, and duration"
+    return None
+
+
+def _source_quality(row: sqlite3.Row) -> int:
+    return {"wav": 4, "wave": 4, "flac": 4, "m4a": 3,
+            "ogg": 2, "oga": 2, "mp3": 1}.get(
+                _commons_extension(row["commons_title"]), 0)
+
+
+def canonical_duplicate_row(left: sqlite3.Row,
+                            right: sqlite3.Row) -> sqlite3.Row:
+    published = [row for row in (left, right)
+                 if row["status"] == ST_PUBLISHED]
+    if published:
+        return min(published, key=lambda row: (
+            row["published_at"] or "", int(row["pageid"])))
+    return min((left, right), key=lambda row: (
+        -_source_quality(row), row["first_upload_ts"] or row["upload_ts"] or "",
+        int(row["pageid"])))
+
+
+def _likely_duplicate_pairs(rows: List[sqlite3.Row]) -> List[Tuple[int, int]]:
+    groups: Dict[Tuple[Any, ...], List[sqlite3.Row]] = {}
+    for row in rows:
+        stem = _commons_stem(row["commons_title"])
+        if stem:
+            groups.setdefault(("stem", stem), []).append(row)
+        article = _identity_key(row["article_title"])
+        reader = _identity_key(row["artist"])
+        recorded = row["recorded_date"] or ""
+        if article and reader and recorded:
+            groups.setdefault(
+                ("article", article, reader, recorded), []).append(row)
+        if row["sha1"]:
+            groups.setdefault(("sha1", row["sha1"]), []).append(row)
+    pairs = set()
+    for members in groups.values():
+        for index, left in enumerate(members):
+            for right in members[index + 1:]:
+                pairs.add(tuple(sorted(
+                    (int(left["pageid"]), int(right["pageid"])))))
+    return sorted(pairs)
+
+
+def reconcile_format_duplicates(
+        cfg: Config, conn: sqlite3.Connection, apply: bool = False,
+        only_pageid: int = 0) -> List[Dict[str, Any]]:
+    """Find only high-confidence format copies of the same performance."""
+    rows = conn.execute(
+        "SELECT * FROM episodes WHERE status IN (?,?) AND duration_s>0"
+        " AND mp3_file IS NOT NULL", (ST_PREPARED, ST_PUBLISHED)).fetchall()
+    matches = []
+    for left_id, right_id in _likely_duplicate_pairs(rows):
+        if only_pageid and only_pageid not in (left_id, right_id):
+            continue
+        left = conn.execute(
+            "SELECT * FROM episodes WHERE pageid=?", (left_id,)).fetchone()
+        right = conn.execute(
+            "SELECT * FROM episodes WHERE pageid=?", (right_id,)).fetchone()
+        if (not left or not right
+                or left["status"] not in (ST_PREPARED, ST_PUBLISHED)
+                or right["status"] not in (ST_PREPARED, ST_PUBLISHED)):
+            continue
+        evidence = duplicate_evidence(left, right)
+        if not evidence:
+            continue
+        try:
+            score = fingerprint_similarity(
+                episode_fingerprint(cfg, conn, left),
+                episode_fingerprint(cfg, conn, right))
+        except (EpisodeError, ContractViolation, OSError,
+                subprocess.TimeoutExpired) as exc:
+            if apply and only_pageid:
+                raise
+            log.warning("duplicate comparison skipped for %d/%d: %s",
+                        left_id, right_id, exc)
+            continue
+        if score < FINGERPRINT_MATCH_THRESHOLD:
+            continue
+        canonical = canonical_duplicate_row(left, right)
+        duplicate = right if canonical["pageid"] == left["pageid"] else left
+        reason = "%s; Chromaprint similarity %.3f" % (evidence, score)
+        matches.append({
+            "canonical": int(canonical["pageid"]),
+            "duplicate": int(duplicate["pageid"]),
+            "score": score,
+            "reason": reason,
+        })
+        if not apply:
+            continue
+        was_published = duplicate["status"] == ST_PUBLISHED
+        now = iso(utcnow())
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET status=?,duplicate_of=?,duplicate_score=?,"
+                " duplicate_reason=?,duplicate_detected_at=?,archive_order=NULL,"
+                " attempts=0,last_error=NULL,updated_at=? WHERE pageid=?",
+                (ST_DUPLICATE, canonical["pageid"], score, reason, now, now,
+                 duplicate["pageid"]))
+            if was_published:
+                debit_removed_runtime(conn, float(duplicate["duration_s"] or 0))
+        log.info("suppressed derivative duplicate %d in favor of %d (%.3f)",
+                 duplicate["pageid"], canonical["pageid"], score)
+    return matches
+
+
 def _mark_episode_error(conn: sqlite3.Connection, pageid: int, exc: Exception) -> None:
     now = iso(utcnow())
     with conn:
@@ -3637,6 +3920,12 @@ def publish_prepared(cfg: Config, session: requests.Session,
             metadata_checked=bool(rendered_holder.get("metadata_checked")),
             allow_images=not bool(row["explicit"]),
             rendered_html=rendered_holder.get("html"))
+        reconcile_format_duplicates(
+            cfg, conn, apply=True, only_pageid=pageid)
+        row = conn.execute(
+            "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+        if row["status"] == ST_DUPLICATE:
+            return False
         staged, public = _media_paths(cfg, row)
         if os.path.isfile(staged):
             os.replace(staged, public)
@@ -3854,6 +4143,7 @@ def select_and_publish(cfg: Config, session: requests.Session,
                        conn: sqlite3.Connection,
                        include_archive: bool = True) -> Dict[str, int]:
     stats = {"new_published": 0, "archive_published": 0, "held": 0, "failed": 0,
+             "duplicates": 0,
              "review_checked": 0, "review_released": 0,
              "repair_checked": 0, "repair_completed": 0}
     recover_stale_preparing(cfg, conn)
@@ -3865,7 +4155,10 @@ def select_and_publish(cfg: Config, session: requests.Session,
         else:
             row = conn.execute(
                 "SELECT status FROM episodes WHERE pageid=?", (pid,)).fetchone()
-            stats["held" if row and row["status"] == ST_REVIEW else "failed"] += 1
+            key = ("held" if row and row["status"] == ST_REVIEW else
+                   "duplicates" if row and row["status"] == ST_DUPLICATE else
+                   "failed")
+            stats[key] += 1
 
     review_repairs = recheck_missing_article_reviews(cfg, session, conn)
     stats["review_checked"] = review_repairs["checked"]
@@ -3877,7 +4170,10 @@ def select_and_publish(cfg: Config, session: requests.Session,
         else:
             row = conn.execute(
                 "SELECT status FROM episodes WHERE pageid=?", (pid,)).fetchone()
-            stats["held" if row and row["status"] == ST_REVIEW else "failed"] += 1
+            key = ("held" if row and row["status"] == ST_REVIEW else
+                   "duplicates" if row and row["status"] == ST_DUPLICATE else
+                   "failed")
+            stats[key] += 1
 
     repairs = repair_recent_published(cfg, session, conn)
     stats["repair_checked"] = repairs["checked"]
@@ -3947,8 +4243,10 @@ def select_and_publish(cfg: Config, session: requests.Session,
             current = conn.execute(
                 "SELECT status FROM episodes WHERE pageid=?",
                 (row["pageid"],)).fetchone()
-            stats["held" if current and current["status"] == ST_REVIEW
-                  else "failed"] += 1
+            key = ("held" if current and current["status"] == ST_REVIEW else
+                   "duplicates" if current and current["status"] == ST_DUPLICATE
+                   else "failed")
+            stats[key] += 1
     return stats
 
 
@@ -4704,7 +5002,8 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
     published_ids = {str(row["pageid"]) for row in all_rows}
     multipart_catalog = conn.execute(
         "SELECT pageid,commons_title,article_title,episode_title,drip_rank,"
-        " first_upload_ts,status FROM episodes").fetchall()
+        " first_upload_ts,status FROM episodes WHERE status<>?",
+        (ST_DUPLICATE,)).fetchall()
     site_series_info = multipart_series_info(multipart_catalog)
     site_series_titles = multipart_series_base_titles(
         multipart_catalog, site_series_info)
@@ -4756,10 +5055,43 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
             _page(cfg, "%s - %s" % (title, cfg.title), body, JS_INDEX,
                   canonical_url=permalink, description=description,
                   image_url=image_url))
+    duplicate_aliases = conn.execute(
+        "SELECT d.pageid,d.episode_title,d.commons_title,d.duplicate_of,"
+        " p.episode_title canonical_episode_title,"
+        " p.commons_title canonical_commons_title"
+        " FROM episodes d JOIN episodes p ON p.pageid=d.duplicate_of"
+        " WHERE d.status=? AND p.status=? ORDER BY d.pageid",
+        (ST_DUPLICATE, ST_PUBLISHED)).fetchall()
+    visible_ids = set(published_ids)
+    for duplicate in duplicate_aliases:
+        pageid = int(duplicate["pageid"])
+        canonical_id = int(duplicate["duplicate_of"])
+        visible_ids.add(str(pageid))
+        title = (duplicate["episode_title"]
+                 or fallback_title(duplicate["commons_title"]))
+        canonical_title = (
+            duplicate["canonical_episode_title"]
+            or fallback_title(duplicate["canonical_commons_title"]))
+        target = episode_url(cfg, canonical_id)
+        directory = os.path.join(episodes_root, str(pageid))
+        os.makedirs(directory, exist_ok=True)
+        body = (
+            _masthead(cfg, len(all_rows))
+            + "<main><h1>%s</h1><p>This file was another encoding of the same "
+              "recording, so it is not a separate podcast episode.</p>"
+              "<p><a href=\"%s\">Continue to %s</a></p></main>" % (
+                  e(title), e(target), e(canonical_title))
+            + footer)
+        atomic_write_bytes(
+            os.path.join(directory, "index.html"),
+            _page(cfg, "%s - %s" % (title, cfg.title), body, JS_INDEX,
+                  canonical_url=target, description=(
+                      "This duplicate source encoding points to %s."
+                      % canonical_title), image_url=cover_url))
     for name in os.listdir(episodes_root):
         path = os.path.join(episodes_root, name)
         if (name.isdigit() and os.path.isdir(path)
-                and name not in published_ids):
+                and name not in visible_ids):
             shutil.rmtree(path)
 
     controls = (
@@ -4831,8 +5163,9 @@ def render_site(cfg: Config, conn: sqlite3.Connection) -> None:
     atomic_write_bytes(os.path.join(cfg.web_dir, "episodes.json"),
                        json.dumps(episodes, ensure_ascii=False,
                                   separators=(",", ":")).encode("utf-8"))
-    log.info("wrote %d listing page(s), %d episode page(s), archive + episodes.json",
-             total_pages, len(all_rows))
+    log.info("wrote %d listing page(s), %d episode page(s), %d duplicate alias(es),"
+             " archive + episodes.json",
+             total_pages, len(all_rows), len(duplicate_aliases))
 
 
 # --------------------------------------------------------------------------
@@ -4877,6 +5210,9 @@ def check_environment(cfg: Config) -> None:
         log.warning("python3-mutagen not installed: chapter images will appear on "
                     "the site and in chapters JSON, but will not be embedded in "
                     "the MP3s (apt install python3-mutagen)")
+    if not find_fpcalc():
+        log.warning("libchromaprint-tools is not installed: derivative-format "
+                    "duplicate detection is unavailable")
     artwork = os.path.join(cfg.web_dir, cfg.artwork_file)
     if not os.path.isfile(artwork):
         log.warning("cover art not found at %s -- the feed will reference it anyway; "
@@ -4979,9 +5315,10 @@ def cmd_run(cfg: Config) -> int:
     render_feed(cfg, conn)
     render_site(cfg, conn)
     log.info("run complete: %d new-upload, %d archive published, %d held, "
+             "%d derivative duplicate(s) suppressed, "
              "%d/%d link holds released, %d/%d late repairs completed, %d failed",
              stats["new_published"], stats["archive_published"],
-             stats["held"],
+             stats["held"], stats["duplicates"],
              stats["review_released"], stats["review_checked"],
              stats["repair_completed"], stats["repair_checked"], stats["failed"])
     return 0
@@ -5000,8 +5337,9 @@ def cmd_refresh(cfg: Config) -> int:
     render_feed(cfg, conn)
     render_site(cfg, conn)
     log.info("refresh complete: %d new-upload published, %d held, "
+             "%d derivative duplicate(s) suppressed, "
              "%d/%d link holds released, %d/%d late repairs completed, %d failed",
-             stats["new_published"], stats["held"],
+             stats["new_published"], stats["held"], stats["duplicates"],
              stats["review_released"], stats["review_checked"],
              stats["repair_completed"], stats["repair_checked"], stats["failed"])
     return 0
@@ -5013,6 +5351,30 @@ def cmd_rebuild(cfg: Config) -> int:
     render_chapters(cfg, conn)
     render_feed(cfg, conn)
     render_site(cfg, conn)
+    return 0
+
+
+def cmd_duplicates(cfg: Config, action: str) -> int:
+    """Audit or suppress verified alternate encodings of one performance."""
+    cfg.ensure_dirs()
+    lock = acquire_lock(cfg)  # noqa: F841 (held until exit)
+    check_environment(cfg)
+    conn = db_connect(cfg)
+    apply = action == "reconcile"
+    matches = reconcile_format_duplicates(cfg, conn, apply=apply)
+    if not matches:
+        print("No high-confidence derivative-format duplicates found.")
+        return 0
+    for match in matches:
+        print("#%(duplicate)d -> #%(canonical)d  score %(score).3f  %(reason)s"
+              % match)
+    if apply:
+        render_chapters(cfg, conn)
+        render_feed(cfg, conn)
+        render_site(cfg, conn)
+        print("Suppressed %d duplicate(s); feed and site rebuilt." % len(matches))
+    else:
+        print("Audit only; no episode status or public output was changed.")
     return 0
 
 
@@ -5512,7 +5874,7 @@ def cmd_status(cfg: Config) -> int:
         shutil.disk_usage(cfg.data_dir).free / 1073741824.0))
     series_info = multipart_series_info(conn.execute(
         "SELECT pageid,commons_title,article_title,drip_rank,first_upload_ts"
-        " FROM episodes").fetchall())
+        " FROM episodes WHERE status<>?", (ST_DUPLICATE,)).fetchall())
     series_count = len({item["key"] for item in series_info.values()})
     print("  multipart sequencing: %d series, %d recording(s) kept in order" % (
         series_count, len(series_info)))
@@ -5722,6 +6084,68 @@ def cmd_selftest() -> int:
             raise AssertionError("require did not raise")
         except ContractViolation:
             pass
+
+    def t_fingerprint_helpers():
+        base = [(index * 2654435761) & 0xffffffff for index in range(200)]
+        lightly_changed = [value ^ 1 for value in base]
+        shifted = [0xffffffff] * 5 + base
+        unrelated = [(~value) & 0xffffffff for value in base]
+        ensure(fingerprint_similarity(base, lightly_changed) == 1.0,
+               "small codec bit differences align")
+        ensure(fingerprint_similarity(base, shifted) == 1.0,
+               "short timing offsets align")
+        ensure(fingerprint_similarity(base, unrelated) < 0.05,
+               "unrelated fingerprints stay separate")
+        ensure(_commons_stem("File:Example reading.FLAC")
+               == _commons_stem("File:example_reading.ogg"),
+               "source stem ignores format, case, and spaces")
+        ensure(_commons_extension("File:Example.ogg") == "ogg",
+               "source format is retained separately")
+
+    def t_duplicate_reconciliation():
+        root = os.path.join(tmp, "duplicates")
+        os.makedirs(root)
+        cfg = _selftest_config(root)
+        cfg.ensure_dirs()
+        conn = db_connect(cfg)
+        _fake_episode(conn, cfg, 801, "Example reading", True, True,
+                      artist="Reader")
+        _fake_episode(conn, cfg, 802, "Example reading", True, True,
+                      artist="Reader")
+        values = [(index * 2654435761) & 0xffffffff for index in range(200)]
+        encoded = json.dumps(values, separators=(",", ":"))
+        with conn:
+            conn.execute(
+                "UPDATE episodes SET commons_title=?,article_title='Example',"
+                " recorded_date='2026-01-02',duration_s=180,sha1='left',"
+                " audio_fingerprint=?,fingerprint_version=? WHERE pageid=801",
+                ("File:Example reading.flac", encoded, FINGERPRINT_VERSION))
+            conn.execute(
+                "UPDATE episodes SET commons_title=?,article_title='Example',"
+                " recorded_date='2026-01-02',duration_s=180,sha1='right',"
+                " audio_fingerprint=?,fingerprint_version=? WHERE pageid=802",
+                ("File:Example reading.ogg", encoded, FINGERPRINT_VERSION))
+            _write_runtime_credit(conn, 500.0, accounting_day(cfg))
+        matches = reconcile_format_duplicates(cfg, conn, apply=True)
+        duplicate = conn.execute(
+            "SELECT * FROM episodes WHERE pageid=802").fetchone()
+        ensure(len(matches) == 1 and matches[0]["canonical"] == 801,
+               "one format pair resolves to the first public episode")
+        ensure(duplicate["status"] == ST_DUPLICATE
+               and duplicate["duplicate_of"] == 801,
+               "duplicate records its canonical episode")
+        ensure(abs(runtime_credit_state(conn)[0] - 320.0) < 0.01,
+               "withdrawn duplicate runtime is removed from the ledger")
+        feed_path = render_feed(cfg, conn)
+        ensure(len(ET.parse(feed_path).findall("./channel/item")) == 1,
+               "duplicate is absent from the feed")
+        render_site(cfg, conn)
+        alias = open(os.path.join(
+            cfg.web_dir, "episodes", "802", "index.html"),
+            encoding="utf-8").read()
+        ensure("episodes/801/" in alias and "another encoding" in alias,
+               "old episode link points to the canonical release")
+        conn.close()
 
     def t_class_rank():
         ensure(best_class({"MILHIST": {"class": "GA"}, "Bio": {"class": "FA"}}) == "FA",
@@ -6913,6 +7337,8 @@ def cmd_selftest() -> int:
     check("slugify safety", t_slugify)
     check("text helpers", t_text_helpers)
     check("contract helpers", t_contracts)
+    check("local fingerprint helpers", t_fingerprint_helpers)
+    check("derivative duplicate reconciliation", t_duplicate_reconciliation)
     check("class ranking", t_class_rank)
     check("article image extractor", t_extractor)
     check("config validation", t_config_validation)
@@ -6987,6 +7413,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     prep = sub.add_parser("prepare", help="privately transcode archive recordings")
     prep.add_argument("--limit", type=int, default=0,
                       help="maximum recordings this invocation (0 = all)")
+    duplicates = sub.add_parser(
+        "duplicates", help="audit alternate encodings of the same recording")
+    duplicates_sub = duplicates.add_subparsers(
+        dest="duplicates_action", required=True)
+    duplicates_sub.add_parser(
+        "audit", help="report high-confidence matches without suppressing them")
+    duplicates_sub.add_parser(
+        "reconcile", help="suppress matches and rebuild public outputs")
     review = sub.add_parser(
         "review", help="screen and decide episodes held for mature content")
     review_sub = review.add_subparsers(dest="review_action", required=True)
@@ -7052,6 +7486,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                               getattr(args, "force", False))
         if args.command == "association":
             return cmd_association(cfg, args.association_action)
+        if args.command == "duplicates":
+            return cmd_duplicates(cfg, args.duplicates_action)
         return {"init": cmd_init, "scan": cmd_scan, "refresh": cmd_refresh,
                 "inventory": cmd_inventory, "run": cmd_run,
                 "rebuild": cmd_rebuild, "retag": cmd_retag,

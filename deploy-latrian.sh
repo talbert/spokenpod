@@ -41,8 +41,8 @@ say "1/8 packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq python3 python3-requests ffmpeg python3-mutagen \
-    libapache2-mod-wsgi-py3 >/dev/null
-echo "ok: python3-requests ffmpeg python3-mutagen mod_wsgi"
+    libchromaprint-tools libapache2-mod-wsgi-py3 >/dev/null
+echo "ok: requests ffmpeg mutagen Chromaprint mod_wsgi"
 
 say "2/8 code -> /opt/spokenpod (git-tracked)"
 install -d /opt/spokenpod /etc/spokenpod

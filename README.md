@@ -40,17 +40,31 @@ Two programs, no framework:
 * **Votes + comments** with anonymous browser tokens, pre-moderation,
   honeypot/time/rate-limit spam gates, and hashed IPs.
 * **`enclosure_prefix`** for OP3-style download analytics.
+* **Derivative-format deduplication**: local Chromaprint comparison catches
+  verified WAV/FLAC/Ogg copies of the same performance. It requires matching
+  article/source evidence, never calls the AcoustID service, and retains the
+  superseded media and a stable episode-page pointer for cached clients.
 
 ## Requirements
 
 ```
 sudo apt install python3 python3-requests ffmpeg python3-mutagen \
-                 libapache2-mod-wsgi-py3
+                 libchromaprint-tools libapache2-mod-wsgi-py3
 ```
 
 `python3-mutagen` is optional (without it, chapters still work on the site
 and in chapters JSON, just not inside the MP3 files). `mod_wsgi` is only
-needed for votes/comments.
+needed for votes/comments. `libchromaprint-tools` supplies `fpcalc` for local
+derivative-format duplicate detection; no AcoustID API key is needed.
+
+Audit or reconcile high-confidence duplicate encodings:
+
+```
+python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini \
+  duplicates audit
+python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini \
+  duplicates reconcile
+```
 
 ## Install
 

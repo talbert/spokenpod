@@ -297,8 +297,9 @@ class Admin:
                 print("Published: %-5d  Prepared: %-5d  Needs review: %-5d" % (
                     counts.get("published", 0), counts.get("prepared", 0),
                     counts.get("review", 0)))
-                print("Errors:    %-5d  Excluded: %-5d" % (
-                    counts.get("error", 0), counts.get("excluded", 0)))
+                print("Errors:    %-5d  Excluded: %-5d  Duplicates: %-5d" % (
+                    counts.get("error", 0), counts.get("excluded", 0),
+                    counts.get("duplicate", 0)))
                 if summary["audit_findings"]:
                     print("Published episodes needing a decision: %d" %
                           summary["audit_findings"])
