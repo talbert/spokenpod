@@ -110,7 +110,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.12.0"
+VERSION = "2.12.1"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -142,6 +142,7 @@ FINGERPRINT_MATCH_THRESHOLD = 0.95
 FINGERPRINT_DURATION_TOLERANCE = 1.0
 FINGERPRINT_MAX_ALIGN_OFFSET = 120
 FINGERPRINT_MAX_BIT_ERROR = 2
+EMPTY_EXTRACT_PARENS = re.compile(r"\(\s*\)")
 
 REVIEW_AUTO_CLEAN = "auto-clean"
 REVIEW_PENDING = "pending"
@@ -2636,7 +2637,9 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
                 "explaintext": "1", "exchars": "1200", "palimit": "max"})
             wpages = wdata.get("query", {}).get("pages", [])
             if wpages and not wpages[0].get("missing"):
-                summary = (wpages[0].get("extract") or "").strip()
+                summary = repair_article_extract(
+                    cfg, session, article_title,
+                    (wpages[0].get("extract") or "").strip())
                 article_class = best_class(wpages[0].get("pageassessments"))
         except EpisodeError as exc:
             log.warning("enwiki enrichment failed for %s: %s", article_title, exc)
@@ -2904,6 +2907,63 @@ def preserve_association_approval(
         resolution["audit"] = ASSOCIATION_APPROVED
 
 
+def clean_empty_extract_parentheses(text: str) -> str:
+    """Remove punctuation left behind when MediaWiki omits noexcerpt text."""
+    lines = []
+    for line in (text or "").splitlines():
+        missing_closers = max(0, line.count("(") - line.count(")"))
+
+        def replacement(_match) -> str:
+            nonlocal missing_closers
+            if missing_closers:
+                missing_closers -= 1
+                return ")"
+            return ""
+
+        line = EMPTY_EXTRACT_PARENS.sub(replacement, line)
+        line = re.sub(r"[ \t]+\)", ")", line)
+        lines.append(re.sub(r"[ \t]{2,}", " ", line).strip())
+    return "\n".join(lines).strip()
+
+
+def merge_clean_lead_summary(extract: str, clean_lead: str) -> str:
+    """Replace a damaged first paragraph while retaining longer extract text."""
+    paragraphs = (extract or "").splitlines()
+    tail = "\n".join(paragraphs[1:]).strip()
+    merged = (clean_lead or "").strip()
+    if tail:
+        merged += ("\n" if merged else "") + tail
+    return clean_empty_extract_parentheses(merged)
+
+
+def repair_article_extract(cfg: Config, session: requests.Session,
+                           article: str, extract: str) -> str:
+    """Repair the empty parentheses produced by TextExtracts + noexcerpt.
+
+    Wikipedia's REST summary removes an omitted pronunciation and its
+    punctuation together. It supplies only the first paragraph, so retain any
+    additional TextExtracts paragraphs after replacing that damaged lead.
+    """
+    if not EMPTY_EXTRACT_PARENS.search(extract or ""):
+        return (extract or "").strip()
+    url = ("https://en.wikipedia.org/api/rest_v1/page/summary/"
+           + quote(article.replace(" ", "_"), safe="()_"))
+    require((urlparse(url).hostname or "") in ALLOWED_API_HOSTS,
+            "summary repair host is allowlisted")
+    try:
+        response = session.get(url, timeout=(10, 30))
+        if response.status_code != 200:
+            raise EpisodeError("summary endpoint returned HTTP %d"
+                               % response.status_code)
+        clean_lead = response.json().get("extract") or ""
+        if clean_lead.strip():
+            log.info("repaired omitted pronunciation artifact in %s", article)
+            return merge_clean_lead_summary(extract, clean_lead)
+    except (EpisodeError, requests.RequestException, ValueError) as exc:
+        log.warning("clean summary fallback failed for %s: %s", article, exc)
+    return clean_empty_extract_parentheses(extract)
+
+
 def fetch_article_screen_metadata(
         cfg: Config, session: requests.Session,
         article: str) -> Tuple[List[str], str, str]:
@@ -2928,7 +2988,9 @@ def fetch_article_screen_metadata(
             cat.get("title", "") for cat in page.get("categories", [])
             if cat.get("title"))
         if not introduction:
-            introduction = (page.get("extract") or "").strip()
+            introduction = repair_article_extract(
+                cfg, session, article,
+                (page.get("extract") or "").strip())
             article_class = best_class(page.get("pageassessments"))
         continuation = data.get("continue")
         if not continuation:
@@ -3313,7 +3375,9 @@ def refresh_article_for_publish(cfg: Config, session: requests.Session,
                 "explaintext": "1", "exchars": "1200", "palimit": "max"})
             pages = data.get("query", {}).get("pages", [])
             if pages and not pages[0].get("missing"):
-                summary = (pages[0].get("extract") or summary).strip()
+                summary = repair_article_extract(
+                    cfg, session, article,
+                    (pages[0].get("extract") or summary).strip())
                 article_class = best_class(pages[0].get("pageassessments"))
         except EpisodeError as exc:
             log.warning("current article refresh failed for %s: %s", article, exc)
@@ -6076,6 +6140,18 @@ def cmd_selftest() -> int:
                == "Elizabeth Needham", "fallback title")
         ensure(normalize_episode_title("The_Cat__in_the_Hat")
                == "The Cat in the Hat", "stored title underscores become spaces")
+        ensure(clean_empty_extract_parentheses("Oberon ( ) is a moon.")
+               == "Oberon is a moon.",
+               "empty noexcerpt punctuation is removed")
+        ensure(clean_empty_extract_parentheses(
+            "Sleight of hand (also called legerdemain () comprises skill.")
+               == "Sleight of hand (also called legerdemain) comprises skill.",
+               "omitted nested pronunciation restores the outer close")
+        ensure(merge_clean_lead_summary(
+            "Oberon () is a moon.\nA second paragraph.",
+            "Oberon is a moon.")
+               == "Oberon is a moon.\nA second paragraph.",
+               "clean lead replacement retains later extract paragraphs")
         ensure(truncate("word " * 100, 30).endswith("…"), "truncate marks cuts")
 
     def t_contracts():
