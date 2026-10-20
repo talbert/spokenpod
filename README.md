@@ -335,7 +335,9 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   audit-published` performs the report-only retrospective audit.
 * `refresh` scans Commons, immediately publishes new uploads, runs the bounded
   30-day late-link repair queue, and re-renders outputs without advancing the
-  archive drip.
+  archive drip. By default, unmistakable WikiTTS/TTSReader recordings are
+  excluded even if Commons places them directly in the broad spoken-English
+  category; set `[source] exclude_speech_synthesis = false` to opt in.
 * `run` does everything `refresh` does, charges one
   `target_minutes_per_day` against the persistent runtime balance, and selects
   prepared archive recordings only when the balance is negative. New uploads

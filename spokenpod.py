@@ -111,7 +111,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.13.0"
+VERSION = "2.14.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -961,6 +961,8 @@ class Config:
             "https://query.wikidata.org/sparql")
         self.spoken_articles_page = get(
             "source", "spoken_articles_page", "")
+        self.exclude_speech_synthesis = getbool(
+            "source", "exclude_speech_synthesis", True)
 
         # [pipeline]
         self.target_minutes_per_day = getint(
@@ -3020,6 +3022,59 @@ def _json_string_list(value: Any) -> List[str]:
         return []
 
 
+def speech_synthesis_source_reason(row: Any) -> str:
+    """Identify unmistakable text-to-speech recordings from Commons metadata.
+
+    Commons may put synthetic recordings directly in the broad spoken-English
+    category, so category membership cannot be the only eligibility boundary.
+    Keep this deliberately narrow: the recording must identify WikiTTS,
+    TTSReader, text-to-speech, or a speech-synthesis category explicitly.
+    """
+    artist = _content_text(row["artist"] or "")
+    if "wikitts" in artist:
+        return "Artist credits WikiTTS"
+    if "ttsreader text to speech" in artist:
+        return "Artist credits TTSReader Text To Speech"
+
+    commons_title = (row["commons_title"] or "").casefold()
+    filename = commons_title.removeprefix("file:").lstrip()
+    if filename.startswith("wikitts ") or filename.startswith("wikitts_"):
+        return "Commons filename identifies WikiTTS"
+
+    for category in _json_string_list(row["commons_categories_json"]):
+        normalized = _content_text(category.removeprefix("Category:"))
+        if "speech synthesis" in normalized or "text to speech" in normalized:
+            return "Commons category identifies speech synthesis"
+    return ""
+
+
+def exclude_ineligible_source(cfg: Config, conn: sqlite3.Connection,
+                              row: sqlite3.Row) -> bool:
+    """Apply source policy before a recording can enter the public feed."""
+    if not cfg.exclude_speech_synthesis:
+        return False
+    reason = speech_synthesis_source_reason(row)
+    if not reason:
+        return False
+    flag = "Synthetic speech source: " + reason
+    now = iso(utcnow())
+    with conn:
+        conn.execute(
+            "UPDATE episodes SET status=?,explicit=0,content_review=?,"
+            " content_flags_json=?,reviewed_at=?,attempts=0,last_error=NULL,"
+            " archive_order=NULL,updated_at=? WHERE pageid=? AND status<>?",
+            (ST_EXCLUDED, REVIEW_EXCLUDED,
+             json.dumps([flag], ensure_ascii=False), now, now,
+             row["pageid"], ST_PUBLISHED))
+    current = conn.execute(
+        "SELECT status FROM episodes WHERE pageid=?", (row["pageid"],)).fetchone()
+    if current and current["status"] == ST_EXCLUDED:
+        log.warning("source-policy exclusion: %s -- %s",
+                    row["commons_title"], reason)
+        return True
+    return False
+
+
 def _json_evidence(value: Any) -> List[Dict[str, Any]]:
     try:
         result = json.loads(value or "[]")
@@ -4056,6 +4111,8 @@ def prepare_episode(cfg: Config, session: requests.Session,
     require(row is not None, "prepare called for unknown pageid %d" % pageid)
     if row["status"] == ST_PUBLISHED:
         return True
+    if exclude_ineligible_source(cfg, conn, row):
+        return False
 
     if row["mp3_file"] and float(row["duration_s"] or 0) > 0:
         staged, public = _media_paths(cfg, row)
@@ -4083,6 +4140,8 @@ def prepare_episode(cfg: Config, session: requests.Session,
 
     try:
         row = enrich(cfg, session, conn, pageid)
+        if exclude_ineligible_source(cfg, conn, row):
+            return False
         src = fetch_original(cfg, session, row)
         try:
             fname, size, duration = transcode(
@@ -4120,6 +4179,8 @@ def publish_prepared(cfg: Config, session: requests.Session,
         require(row is not None, "publish called for unknown pageid %d" % pageid)
         if row["status"] == ST_PUBLISHED:
             return True
+        if exclude_ineligible_source(cfg, conn, row):
+            return False
         require(bool(row["mp3_file"]), "prepared row records an MP3 filename")
         require(float(row["duration_s"] or 0) > 0, "prepared duration is positive")
 
@@ -4357,7 +4418,7 @@ def select_and_publish(cfg: Config, session: requests.Session,
                        conn: sqlite3.Connection,
                        include_archive: bool = True) -> Dict[str, int]:
     stats = {"new_published": 0, "archive_published": 0, "held": 0, "failed": 0,
-             "duplicates": 0,
+             "duplicates": 0, "source_excluded": 0,
              "review_checked": 0, "review_released": 0,
              "repair_checked": 0, "repair_completed": 0}
     recover_stale_preparing(cfg, conn)
@@ -4371,6 +4432,7 @@ def select_and_publish(cfg: Config, session: requests.Session,
                 "SELECT status FROM episodes WHERE pageid=?", (pid,)).fetchone()
             key = ("held" if row and row["status"] == ST_REVIEW else
                    "duplicates" if row and row["status"] == ST_DUPLICATE else
+                   "source_excluded" if row and row["status"] == ST_EXCLUDED else
                    "failed")
             stats[key] += 1
 
@@ -4386,6 +4448,7 @@ def select_and_publish(cfg: Config, session: requests.Session,
                 "SELECT status FROM episodes WHERE pageid=?", (pid,)).fetchone()
             key = ("held" if row and row["status"] == ST_REVIEW else
                    "duplicates" if row and row["status"] == ST_DUPLICATE else
+                   "source_excluded" if row and row["status"] == ST_EXCLUDED else
                    "failed")
             stats[key] += 1
 
@@ -4434,7 +4497,12 @@ def select_and_publish(cfg: Config, session: requests.Session,
         pid = candidates[0]
         tried.add(pid)
         if not prepare_episode(cfg, session, conn, pid):
-            stats["failed"] += 1
+            current = conn.execute(
+                "SELECT status FROM episodes WHERE pageid=?", (pid,)).fetchone()
+            key = ("source_excluded"
+                   if current and current["status"] == ST_EXCLUDED
+                   else "failed")
+            stats[key] += 1
 
     planned_seconds = sum(float(row["duration_s"] or 0) for row in batch)
     log.info("runtime balance: -%s; selected %d archive episode(s), %s",
@@ -4459,6 +4527,8 @@ def select_and_publish(cfg: Config, session: requests.Session,
                 (row["pageid"],)).fetchone()
             key = ("held" if current and current["status"] == ST_REVIEW else
                    "duplicates" if current and current["status"] == ST_DUPLICATE
+                   else "source_excluded"
+                   if current and current["status"] == ST_EXCLUDED
                    else "failed")
             stats[key] += 1
     return stats
@@ -5529,10 +5599,10 @@ def cmd_run(cfg: Config) -> int:
     render_feed(cfg, conn)
     render_site(cfg, conn)
     log.info("run complete: %d new-upload, %d archive published, %d held, "
-             "%d derivative duplicate(s) suppressed, "
+             "%d source-policy exclusion(s), %d derivative duplicate(s) suppressed, "
              "%d/%d link holds released, %d/%d late repairs completed, %d failed",
              stats["new_published"], stats["archive_published"],
-             stats["held"], stats["duplicates"],
+             stats["held"], stats["source_excluded"], stats["duplicates"],
              stats["review_released"], stats["review_checked"],
              stats["repair_completed"], stats["repair_checked"], stats["failed"])
     return 0
@@ -5551,9 +5621,10 @@ def cmd_refresh(cfg: Config) -> int:
     render_feed(cfg, conn)
     render_site(cfg, conn)
     log.info("refresh complete: %d new-upload published, %d held, "
-             "%d derivative duplicate(s) suppressed, "
+             "%d source-policy exclusion(s), %d derivative duplicate(s) suppressed, "
              "%d/%d link holds released, %d/%d late repairs completed, %d failed",
-             stats["new_published"], stats["held"], stats["duplicates"],
+             stats["new_published"], stats["held"], stats["source_excluded"],
+             stats["duplicates"],
              stats["review_released"], stats["review_checked"],
              stats["repair_completed"], stats["repair_checked"], stats["failed"])
     return 0
@@ -6286,6 +6357,23 @@ def cmd_selftest() -> int:
                "SpeakThings wrapper is removed")
         ensure(reader_from_artist("<a href='x'>Jane &amp; Joe</a>") == "Jane & Joe",
                "ordinary Commons Artist credit is preserved")
+        synthetic = {
+            "artist": "WikiTTS - TTSReader Text To Speech",
+            "commons_title": "File:WikiTTS New Zealand Wikipedia article.ogg",
+            "commons_categories_json": json.dumps(
+                ["Category:Spoken English Wikipedia"]),
+        }
+        ensure(speech_synthesis_source_reason(synthetic)
+               == "Artist credits WikiTTS",
+               "explicit WikiTTS artist metadata is excluded")
+        human = {
+            "artist": "Arsia Mons",
+            "commons_title": "File:En-Oberon (moon)-article.ogg",
+            "commons_categories_json": json.dumps(
+                ["Category:Spoken English Wikipedia"]),
+        }
+        ensure(not speech_synthesis_source_reason(human),
+               "ordinary volunteer narration remains eligible")
         ensure(fallback_title("File:En-Elizabeth Needham-article.oga")
                == "Elizabeth Needham", "fallback title")
         ensure(normalize_episode_title("The_Cat__in_the_Hat")
