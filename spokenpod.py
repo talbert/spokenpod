@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spokenpod 2.13 -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
+spokenpod -- turn Wikimedia Commons "Spoken English Wikipedia" recordings
 into a podcast: RSS 2.0 + iTunes tags, self-hosted MP3s, a static episode site
 with search, per-episode article imagery, and optional community votes/comments.
 

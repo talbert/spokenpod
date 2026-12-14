@@ -6,7 +6,10 @@ per-episode article imagery and chapters, a searchable episode site, and
 optional community votes and comments. Built for a Debian 11-era box
 (latrian: PureOS 10, Apache, Let's Encrypt) and portable to any VPS.
 
-Two programs, no framework:
+See [Technical notes](TECHNICAL-NOTES.md) for the recording sources, audio
+settings, artwork, publishing schedule and recovery checks.
+
+## Programs
 
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
   genuinely new uploads promptly. One daily `run` uses a persistent runtime
@@ -14,6 +17,8 @@ Two programs, no framework:
   Single file, stdlib + `requests`, state in one SQLite database.
 * `social_api.py`, a small WSGI app for votes and comments. Optional: the
   site hides those widgets automatically when the API is absent.
+* `spokenpod_admin.py` provides a terminal menu for inspecting the catalog,
+  reviewing flagged episodes and managing the service.
 
 ## What v2 adds over v1
 
@@ -361,9 +366,10 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
   if `run` is repeated. Surplus minutes carry forward; two 45-minute new uploads
   leave 60 minutes of credit after that day's target and pause the next two
   archive batches. Missed scheduler days do not create a catch-up flood.
-* Feed/site are pure functions of the database; `selftest` (23 checks)
-  verifies this plus injection-safety, drip math, transcode, image ops,
-  extractor behavior, and chapters. Run it after any edit.
+* Run `python3 spokenpod.py selftest` after edits. The 27 checks cover
+  repeatable rendering with fixed inputs, injection safety, release pacing,
+  transcoding, image processing, article matching and chapters. Install Mutagen
+  to exercise ID3 chapter embedding.
 
 ## Known rough edges
 
@@ -372,8 +378,8 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * `itunes:duration` and enclosure length are exact, but apps showing chapter
   titles will show caption text truncated to 80 chars.
 * Vote totals are honest-effort, not tamper-proof (see above).
-* The archive search links titles to the current article (the index page
-  only carries the latest 50 players); use the MP3 link for direct audio.
+* Archive search results link to permanent episode pages. Listing pages
+  show 25 episodes by default. Use the MP3 link for direct audio.
 
 ## Licensing
 
