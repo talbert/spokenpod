@@ -176,6 +176,7 @@ center-out sequence of clean recordings, so a hold does not block the batch.
 
 SpokenPod excludes pronunciation clips identified by the Commons description
 or by an explicit pronunciation filename on a recording under ten seconds.
+It also excludes numbered English Wikipedia audio templates.
 The source check applies to new and archived files. With review enabled,
 other recordings under ten seconds pause for a human check. A published
 audit flags suspect recordings for inspection and leaves them online.

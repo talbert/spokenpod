@@ -186,7 +186,7 @@ DEFAULT_CONTENT_SOFT_TEXT_TERMS = (
     "fetish*", "bdsm", "sexual assault", "rape", "incest", "self-harm",
     "suicide", "torture",
 )
-FLAG_PRONUNCIATION = "Check recording type: possible pronunciation clip"
+FLAG_RECORDING_TYPE = "Check recording type: possible non-article audio"
 FLAG_NO_ARTICLE = "No verified English Wikipedia article link"
 FLAG_ARTICLE_ASSOCIATION = "Article-link evidence needs review"
 FLAG_SHORT_ARCHIVE_PREFIX = "Archive duration review"
@@ -3073,9 +3073,12 @@ def speech_synthesis_source_reason(row: Any) -> str:
     return ""
 
 
-def pronunciation_source_reason(row: sqlite3.Row) -> str:
-    """Identify pronunciation recordings from the file, not the article."""
+def non_article_source_reason(row: sqlite3.Row) -> str:
+    """Identify non-article recordings from their own metadata."""
     description = _content_text(row["commons_description"] or "")
+    if re.match(r"^file:en-audio template-wikipedia \d+\b",
+                _content_text(row["commons_title"] or "")):
+        return "Wikipedia audio template"
     if re.match(r"^(?:english\s*:\s*)?(?:(?:american|british) english |english )?"
                 r"pronunciation of\b", description):
         return "Commons description identifies a pronunciation"
@@ -3090,7 +3093,7 @@ def pronunciation_source_reason(row: sqlite3.Row) -> str:
 
 
 def recording_review_signal(row: sqlite3.Row) -> str:
-    reason = pronunciation_source_reason(row)
+    reason = non_article_source_reason(row)
     if reason:
         return reason
     seconds = float(row["duration_s"] or row["source_duration_s"] or 0)
@@ -3102,9 +3105,9 @@ def recording_review_signal(row: sqlite3.Row) -> str:
 def exclude_ineligible_source(cfg: Config, conn: sqlite3.Connection,
                               row: sqlite3.Row) -> bool:
     """Apply source policy before a recording can enter the public feed."""
-    reason = pronunciation_source_reason(row)
+    reason = non_article_source_reason(row)
     if reason:
-        flag = "Pronunciation clip: " + reason
+        flag = reason if reason == "Wikipedia audio template" else "Pronunciation clip: " + reason
     elif cfg.exclude_speech_synthesis and (reason := speech_synthesis_source_reason(row)):
         flag = "Synthetic speech source: " + reason
     else:
@@ -3391,8 +3394,8 @@ def evaluate_episode_content(
     signal = recording_review_signal(row)
     if signal:
         evidence.append(_evidence(
-            "Recording type", "pronunciation", "hard", 1,
-            FLAG_PRONUNCIATION, signal))
+            "Recording type", "non-article audio", "hard", 1,
+            FLAG_RECORDING_TYPE, signal))
     article = (row["article_title"] or "").strip()
     categories: List[str] = []
     introduction = row["summary"] or ""
@@ -3496,7 +3499,7 @@ def screen_episode_content(cfg: Config, session: requests.Session,
         return row
     row = refresh_article_association_for_publish(cfg, session, conn, pageid)
     # The recheck can supply a description missing from a prepared record.
-    if pronunciation_source_reason(row) and exclude_ineligible_source(cfg, conn, row):
+    if non_article_source_reason(row) and exclude_ineligible_source(cfg, conn, row):
         return conn.execute(
             "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
     if row["content_review"] in (REVIEW_APPROVED_CLEAN,
@@ -5962,7 +5965,7 @@ def audit_published_content(cfg: Config, session: requests.Session,
                 cfg, session, conn, row, refresh_recorded=force)
             flags = result["flags"]
             # An explicit label cannot resolve a wrong recording.
-            if flags and row["explicit"] and FLAG_PRONUNCIATION not in flags:
+            if flags and row["explicit"] and FLAG_RECORDING_TYPE not in flags:
                 audit = AUDIT_COVERED_EXPLICIT
                 stats["covered_explicit"] += 1
             elif flags:
@@ -7191,6 +7194,7 @@ def cmd_selftest() -> int:
                 (304, "Ordinary short reading", 8.0, None),
                 (305, "Unmarked file", 12.0, "Pronunciation of a name"),
                 (306, "Short article", 10.0, None),
+                (307, "En-audio template-Wikipedia 03 cc-by-sa", 23, None),
             ):
                 _fake_episode(conn, cfg, pid, name, False, False, is_new=1)
                 with conn:
@@ -7218,9 +7222,9 @@ def cmd_selftest() -> int:
                        and "Pronunciation clip" in clip["content_flags_json"]
                        and 204070916 not in pick_new_uploads(cfg, conn),
                        "confirmed clip stays out of the feed and retry queue")
-                for pid in (10504070, 301, 302, 303, 304, 305, 306):
+                for pid in (10504070, 301, 302, 303, 304, 305, 306, 307):
                     row = screen_episode_content(cfg, None, conn, pid, force=True)
-                    expected = (ST_EXCLUDED if pid in (302, 305) else
+                    expected = (ST_EXCLUDED if pid in (302, 305, 307) else
                                 ST_REVIEW if pid in (303, 304) else ST_PREPARED)
                     ensure(row["status"] == expected, "source review for %d" % pid)
                 with conn:
