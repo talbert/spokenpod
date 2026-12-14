@@ -35,7 +35,6 @@ settings, artwork, publishing schedule and recovery checks.
 * **Article imagery** uses the linked article revision when available.
   A precise recording date or the first Commons upload time supplies a fallback.
   The pipeline downloads eligible Commons images and serves local copies.
-
 * **Episode artwork**: the first article image, letterboxed onto a 1400 px
   square, becomes per-episode `itunes:image` art and the MP3's cover.
 * **Chapters**: the images become evenly spaced chapters, delivered three
@@ -73,6 +72,7 @@ python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini \
 
 ## Install on a new host
 
+Install the [requirements](#requirements) first.
 These steps assume a fresh Debian-style host with an existing HTTPS Apache
 site and a regular account for the pipeline. Run them from the repository
 root as that account. Use [the migration guide](MIGRATION.md) to move an
@@ -307,7 +307,7 @@ You delegated the auth decision, so here is what you got and why:
 CLI: `pending`, `approve ID..`, `reject ID..`, `delete ID..`,
 `comments PID`, `stats`, `selftest`.
 
-## Before submitting to Apple/Spotify
+## Before submitting to podcast directories
 
 1. Use your own direct feed, for example
    `https://podcast.example.org/podcast/feed.xml`. A later host or URL change is
