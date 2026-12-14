@@ -4550,7 +4550,8 @@ def select_and_publish(cfg: Config, session: requests.Session,
 # Rendering: description, chapters JSON, RSS feed
 # --------------------------------------------------------------------------
 
-def recorded_when(row: sqlite3.Row) -> str:
+def recorded_when(cfg: Config, row: sqlite3.Row) -> str:
+    """Distinguish a known recording year from the local upload date."""
     recorded = row["recorded_date"] or ""
     if recorded:
         try:
@@ -4561,6 +4562,14 @@ def recorded_when(row: sqlite3.Row) -> str:
             if precision == 10 and len(recorded) >= 7:
                 return datetime.strptime(
                     recorded[:7], "%Y-%m").strftime("%B %Y")
+            if precision == 9 and re.fullmatch(r"[0-9]{4}", recorded):
+                upload = row["first_upload_ts"] or row["upload_ts"]
+                if upload:
+                    try:
+                        local = parse_iso(upload).astimezone(cfg.accounting_timezone)
+                    except (ValueError, OverflowError):
+                        return recorded
+                    return recorded + " · uploaded " + local.strftime("%B %-d, %Y")
             if len(recorded) >= 4:
                 return recorded[:4]
         except (TypeError, ValueError):
@@ -4579,7 +4588,7 @@ def episode_description(cfg: Config, row: sqlite3.Row) -> str:
     if row["summary"]:
         parts.append(truncate(row["summary"], 1000))
     credit = ["Read by %s. Recorded %s; the article may have changed since."
-              % (row["artist"] or "a Wikipedia volunteer", recorded_when(row))]
+              % (row["artist"] or "a Wikipedia volunteer", recorded_when(cfg, row))]
     if row["rev_url"]:
         credit.append("The article as it stood when recorded: %s" % row["rev_url"])
     if row["article_url"]:
@@ -5154,7 +5163,7 @@ def _episode_entry(cfg: Config, r: sqlite3.Row, detail: bool = False) -> str:
     if r["article_class"]:
         badges.append("<span class=\"badge\">%s</span>" % e(r["article_class"]))
     meta = "%sread by <b>%s</b> · recorded %s · %s · %.1f MB" % (
-        "".join(badges), e(r["artist"] or "a volunteer"), e(recorded_when(r)),
+        "".join(badges), e(r["artist"] or "a volunteer"), e(recorded_when(cfg, r)),
         hms(float(r["duration_s"] or 0)), (r["mp3_bytes"] or 0) / 1048576.0)
     summary_text = r["summary"] or ""
     if not detail:
@@ -7288,6 +7297,23 @@ def cmd_selftest() -> int:
     def t_render_outputs():
         cfg = cfg_holder["cfg"]
         conn = cfg_holder["conn"]
+        dates = dict(recorded_date="2005", recorded_date_precision=9,
+                     first_upload_ts="2007-09-14T05:30:00Z",
+                     upload_ts="2026-11-29T10:00:00Z", cm_timestamp=None)
+        ensure(recorded_when(cfg, dates) == "2005 · uploaded September 13, 2007",
+               "prefer first upload and use local daylight time")
+        dates.update(first_upload_ts=None, upload_ts="2026-12-14T06:30:00Z")
+        ensure(recorded_when(cfg, dates) == "2005 · uploaded December 13, 2026",
+               "use upload timestamp in local standard time")
+        for missing in (None, "bad"):
+            dates.update(upload_ts=missing, cm_timestamp="2026-12-14T06:30:00Z")
+            ensure(recorded_when(cfg, dates) == "2005",
+                   "never present a category date as the upload date")
+        dates.update(upload_ts="2026-11-29T10:00:00Z",
+                     recorded_date="2005-01", recorded_date_precision=10)
+        ensure(recorded_when(cfg, dates) == "January 2005", "keep month precision")
+        dates.update(recorded_date="2005-01-02", recorded_date_precision=11)
+        ensure(recorded_when(cfg, dates) == "January 2, 2005", "keep exact dates")
         _fake_episode(conn, cfg, 201, "<script>alert(1)</script> Injection",
                       published=True, with_file=True, summary="Sum & <b>mary</b>.")
         _fake_episode(conn, cfg, 202, "Ghost Episode", published=True,
@@ -7306,7 +7332,9 @@ def cmd_selftest() -> int:
                           published=True, with_file=True)
         with conn:
             conn.execute(
-                "UPDATE episodes SET desc_url=?,license_url=? WHERE pageid=201",
+                "UPDATE episodes SET recorded_date='2026',recorded_date_precision=9,"
+                " first_upload_ts='2026-12-13T02:45:00Z',"
+                " desc_url=?,license_url=? WHERE pageid=201",
                 ("https://commons.wikimedia.org/wiki/File:Test.ogg",
                  "https://creativecommons.org/licenses/by-sa/4.0/"))
             conn.execute(
@@ -7341,6 +7369,9 @@ def cmd_selftest() -> int:
                "fileless published row excluded from feed")
         inj = [i for i in items if "Injection" in (i.findtext("title") or "")]
         ensure(len(inj) == 1, "injection episode present exactly once")
+        year_label = "2026 · uploaded December 12, 2026"
+        ensure("Recorded " + year_label in (inj[0].findtext("description") or ""),
+               "feed distinguishes recording year and local upload day")
         enc = inj[0].find("enclosure")
         ensure(enc is not None and enc.get("type") == "audio/mpeg"
                and enc.get("url", "").startswith("https://example.test/podcast/audio/")
@@ -7377,6 +7408,8 @@ def cmd_selftest() -> int:
         ensure("<script>" not in raw, "feed XML escaped by construction")
         render_site(cfg, conn)
         idx = open(os.path.join(cfg.web_dir, "index.html"), encoding="utf-8").read()
+        ensure("recorded " + year_label in idx,
+               "website distinguishes recording year and local upload day")
         ensure("/favicon.ico" in idx and "/art/favicon-32.png" in idx
                and "/art/apple-touch-icon.png" in idx,
                "all generated pages advertise the favicon family")
