@@ -2138,6 +2138,18 @@ def normalize_recording_date(value: str
             return month.group(1), 10
         except ValueError:
             pass
+    # Both month-first and day-first uploads occur. Never guess a locale.
+    numeric = re.fullmatch(r"([0-9]{1,2})-([0-9]{1,2})-([0-9]{4})", plain)
+    if numeric:
+        first, second, year_number = map(int, numeric.groups())
+        candidates = set()
+        for m, d in ((first, second), (second, first)):
+            try:
+                candidates.add(date(year_number, m, d))
+            except ValueError:
+                continue
+        if len(candidates) == 1:
+            return candidates.pop().isoformat(), 11
     for fmt in ("%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y"):
         try:
             return datetime.strptime(plain, fmt).strftime("%Y-%m-%d"), 11
@@ -6648,6 +6660,17 @@ def cmd_selftest() -> int:
             globals()["api_get"] = original_api_get
 
     def t_layered_article_evidence():
+        for raw, expected in (
+                ("12-13-2026", ("2026-12-13", 11)),
+                ("13-12-2026", ("2026-12-13", 11)),
+                ("12-12-2026", ("2026-12-12", 11)),
+                ("2-29-2024", ("2024-02-29", 11)),
+                ("03-04-2026", ("2026", 9)),
+                ("02-29-2025", ("2025", 9)),
+                ("2026-12-13", ("2026-12-13", 11))):
+            ensure(normalize_recording_date(raw) == expected,
+                   "use precise numeric recording dates only when unambiguous")
+
         cfg = cfg_holder["cfg"]
         echidna = (
             "<p>Spoken word version of "
