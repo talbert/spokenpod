@@ -174,6 +174,13 @@ appears, the full screen runs again and a clean new upload can publish promptly.
 When an archive batch is due, the selector advances through the frozen
 center-out sequence of clean recordings, so a hold does not block the batch.
 
+SpokenPod excludes pronunciation clips identified by the Commons description
+or by an explicit pronunciation filename on a recording under ten seconds.
+The source check applies to new and archived files. With review enabled,
+other recordings under ten seconds pause for a human check. A published
+audit flags suspect recordings for inspection and leaves them online.
+The topic of the article alone never identifies a pronunciation clip.
+
 Archive recordings shorter than `archive_review_min_seconds` are also held as
 they reach the selection pool. New uploads bypass this duration-only gate and
 continue to publish promptly. Established multipart works are compared by

@@ -186,6 +186,7 @@ DEFAULT_CONTENT_SOFT_TEXT_TERMS = (
     "fetish*", "bdsm", "sexual assault", "rape", "incest", "self-harm",
     "suicide", "torture",
 )
+FLAG_PRONUNCIATION = "Check recording type: possible pronunciation clip"
 FLAG_NO_ARTICLE = "No verified English Wikipedia article link"
 FLAG_ARTICLE_ASSOCIATION = "Article-link evidence needs review"
 FLAG_SHORT_ARCHIVE_PREFIX = "Archive duration review"
@@ -3072,15 +3073,42 @@ def speech_synthesis_source_reason(row: Any) -> str:
     return ""
 
 
+def pronunciation_source_reason(row: sqlite3.Row) -> str:
+    """Identify pronunciation recordings from the file, not the article."""
+    description = _content_text(row["commons_description"] or "")
+    if re.match(r"^(?:english\s*:\s*)?(?:(?:american|british) english |english )?"
+                r"pronunciation of\b", description):
+        return "Commons description identifies a pronunciation"
+    # Older rows can lack descriptions. A long reading of an article such
+    # as "Pronunciation of GIF" must remain eligible.
+    seconds = float(row["duration_s"] or row["source_duration_s"] or 0)
+    name = _content_text(row["commons_title"] or "")
+    if 0 < seconds < 10 and re.search(
+            r"\bpronunciation\.(?:ogg|oga|opus|mp3|wav)$", name):
+        return "Short recording explicitly named as a pronunciation"
+    return ""
+
+
+def recording_review_signal(row: sqlite3.Row) -> str:
+    reason = pronunciation_source_reason(row)
+    if reason:
+        return reason
+    seconds = float(row["duration_s"] or row["source_duration_s"] or 0)
+    if 0 < seconds < 10:
+        return "Check whether this %.1f-second recording reads an article" % seconds
+    return ""
+
+
 def exclude_ineligible_source(cfg: Config, conn: sqlite3.Connection,
                               row: sqlite3.Row) -> bool:
     """Apply source policy before a recording can enter the public feed."""
-    if not cfg.exclude_speech_synthesis:
+    reason = pronunciation_source_reason(row)
+    if reason:
+        flag = "Pronunciation clip: " + reason
+    elif cfg.exclude_speech_synthesis and (reason := speech_synthesis_source_reason(row)):
+        flag = "Synthetic speech source: " + reason
+    else:
         return False
-    reason = speech_synthesis_source_reason(row)
-    if not reason:
-        return False
-    flag = "Synthetic speech source: " + reason
     now = iso(utcnow())
     with conn:
         conn.execute(
@@ -3360,6 +3388,11 @@ def evaluate_episode_content(
         ) -> Dict[str, Any]:
     """Collect deterministic evidence without changing publication state."""
     evidence: List[Dict[str, Any]] = []
+    signal = recording_review_signal(row)
+    if signal:
+        evidence.append(_evidence(
+            "Recording type", "pronunciation", "hard", 1,
+            FLAG_PRONUNCIATION, signal))
     article = (row["article_title"] or "").strip()
     categories: List[str] = []
     introduction = row["summary"] or ""
@@ -3462,6 +3495,10 @@ def screen_episode_content(cfg: Config, session: requests.Session,
     if not cfg.review_enabled:
         return row
     row = refresh_article_association_for_publish(cfg, session, conn, pageid)
+    # The recheck can supply a description missing from a prepared record.
+    if pronunciation_source_reason(row) and exclude_ineligible_source(cfg, conn, row):
+        return conn.execute(
+            "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
     if row["content_review"] in (REVIEW_APPROVED_CLEAN,
                                   REVIEW_APPROVED_EXPLICIT) and \
             row["association_audit"] != ASSOCIATION_NEEDS_REVIEW:
@@ -4212,7 +4249,7 @@ def publish_prepared(cfg: Config, session: requests.Session,
         row = screen_episode_content(
             cfg, session, conn, pageid, force=True,
             rendered_holder=rendered_holder)
-        if row["status"] == ST_REVIEW:
+        if row["status"] in (ST_REVIEW, ST_EXCLUDED):
             return False
         row = refresh_article_for_publish(
             cfg, session, conn, pageid, association_checked=True,
@@ -4342,7 +4379,7 @@ def screen_prepared_archive_pool(cfg: Config, session: requests.Session,
                     force=duration_hold,
                     archive_review_duration_s=review_durations.get(
                         int(row["pageid"]), 0.0))
-                if result["status"] == ST_REVIEW:
+                if result["status"] in (ST_REVIEW, ST_EXCLUDED):
                     stats["held"] += 1
                 else:
                     stats["clean"] += 1
@@ -5924,7 +5961,8 @@ def audit_published_content(cfg: Config, session: requests.Session,
             result = evaluate_episode_content(
                 cfg, session, conn, row, refresh_recorded=force)
             flags = result["flags"]
-            if flags and row["explicit"]:
+            # An explicit label cannot resolve a wrong recording.
+            if flags and row["explicit"] and FLAG_PRONUNCIATION not in flags:
                 audit = AUDIT_COVERED_EXPLICIT
                 stats["covered_explicit"] += 1
             elif flags:
@@ -7133,6 +7171,68 @@ def cmd_selftest() -> int:
                and 706 not in ready_ids,
                "held episodes are absent from the daily selection pool")
 
+    def t_pronunciation_review():
+        from unittest.mock import patch
+        root = os.path.join(tmp, "pronunciation-review")
+        os.makedirs(root)
+        cfg = _selftest_config(root)
+        cfg.ensure_dirs()
+        conn = db_connect(cfg)
+        try:
+            for pid, name, seconds, description in (
+                (204070916, "En-us-Avril Lavigne", 1.9,
+                 'English: Pronunciation of "Avril Lavigne" in American English'),
+                (10504070, "Avril Lavigne Wikipedia Article Read By Jules Ismail",
+                 1687.3, "Audio Recording of the Wikipedia article on Avril Lavigne"),
+                (301, "En-Pronunciation of GIF-article", 1070.8,
+                 "Spoken version of the article Pronunciation of GIF"),
+                (302, "South African Motto Pronunciation", 3.7, None),
+                (303, "En-zw-Glenres", 2.0, None),
+                (304, "Ordinary short reading", 8.0, None),
+                (305, "Unmarked file", 12.0, "Pronunciation of a name"),
+                (306, "Short article", 10.0, None),
+            ):
+                _fake_episode(conn, cfg, pid, name, False, False, is_new=1)
+                with conn:
+                    conn.execute(
+                        "UPDATE episodes SET status=?,duration_s=?,mp3_file=?,"
+                        " commons_description=?,article_title=?,content_review=?"
+                        " WHERE pageid=?",
+                        (ST_PREPARED, seconds, "%d.mp3" % pid, description,
+                         "Avril Lavigne" if pid > 1000 else name, REVIEW_AUTO_CLEAN, pid))
+
+            def current(cfg, session, conn, pageid):
+                return conn.execute(
+                    "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
+
+            with patch.dict(globals(), {
+                    "refresh_article_association_for_publish": current,
+                    "fetch_article_screen_metadata": lambda *a: ([], "Article.", "B")}):
+                cfg.exclude_speech_synthesis = False
+                cfg.review_enabled = False
+                ensure(not publish_prepared(cfg, None, conn, 204070916),
+                       "new pronunciation clip cannot publish")
+                cfg.review_enabled = True
+                clip = current(cfg, None, conn, 204070916)
+                ensure(clip["status"] == ST_EXCLUDED and not clip["published_at"]
+                       and "Pronunciation clip" in clip["content_flags_json"]
+                       and 204070916 not in pick_new_uploads(cfg, conn),
+                       "confirmed clip stays out of the feed and retry queue")
+                for pid in (10504070, 301, 302, 303, 304, 305, 306):
+                    row = screen_episode_content(cfg, None, conn, pid, force=True)
+                    expected = (ST_EXCLUDED if pid in (302, 305) else
+                                ST_REVIEW if pid in (303, 304) else ST_PREPARED)
+                    ensure(row["status"] == expected, "source review for %d" % pid)
+                with conn:
+                    conn.execute("UPDATE episodes SET status=?,explicit=1 WHERE pageid=302",
+                                 (ST_PUBLISHED,))
+                audit = audit_published_content(cfg, None, conn, force=True)
+                ensure(audit["needs_review"] == 1
+                       and current(cfg, None, conn, 302)["status"] == ST_PUBLISHED,
+                       "audit flags even explicit clips without unpublishing")
+        finally:
+            conn.close()
+
     def t_deterministic_content_scanner():
         cfg = cfg_holder["cfg"]
         conn = cfg_holder["conn"]
@@ -7815,6 +7915,7 @@ def cmd_selftest() -> int:
             "human approval releases a short archive recording")
         conn.close()
 
+    check("pronunciation clip review", t_pronunciation_review)
     check("slugify safety", t_slugify)
     check("text helpers", t_text_helpers)
     check("contract helpers", t_contracts)
