@@ -374,3 +374,10 @@ outgrow that feed limit, while every MP3 request still reaches the origin.
 * Vote totals are honest-effort, not tamper-proof (see above).
 * The archive search links titles to the current article (the index page
   only carries the latest 50 players); use the MP3 link for direct audio.
+
+## Licensing
+
+All project code is available under the [MIT License](LICENSE). Original
+non-code material without a prior license is available under
+[CC BY-SA 4.0](LICENSE-CONTENT.md). Existing licenses and third-party credits
+remain in effect. Each podcast episode links to the sources for its media.
