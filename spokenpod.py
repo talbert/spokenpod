@@ -53,8 +53,8 @@ Design contracts (HDZ):
 Security notes (CSS):
   * CWE-78: every subprocess call uses argument lists, never shell=True.
   * CWE-22: local names are `<pageid>-<slug>` where slug is [a-z0-9-] only.
-  * CWE-918: media downloads are refused unless the host is
-    upload.wikimedia.org; APIs are pinned to Commons, enwiki, and WDQS.
+  * CWE-918: audio uses upload.wikimedia.org. Commons images may also
+    use thumb.wikimedia.org. APIs are pinned to Commons, enwiki, and WDQS.
   * CWE-79/91: RSS/JSON built by construction (ElementTree, json.dumps);
     HTML escapes every interpolated value; site JS renders user content with
     textContent, never innerHTML.
@@ -1994,6 +1994,20 @@ def rendered_article_text(html_text: str) -> str:
     return re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
 
 
+def allowed_commons_image_url(url: str) -> bool:
+    """Accept only HTTPS Commons images, including Wikimedia's thumbnail CDN."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or ".." in unquote(parsed.path).split("/"):
+        return False
+    if parsed.netloc == "thumb.wikimedia.org":
+        return parsed.path.startswith("/wikipedia/commons/thumb/")
+    return (parsed.netloc == "upload.wikimedia.org"
+            and parsed.path.startswith("/wikipedia/commons/"))
+
+
 def extract_article_images(html_text: str, min_px: int,
                            max_n: int) -> List[Dict[str, str]]:
     """Filter + normalize the extractor's candidates. Only Wikimedia Commons
@@ -2011,9 +2025,7 @@ def extract_article_images(html_text: str, min_px: int,
         src = c["src"]
         if src.startswith("//"):
             src = "https:" + src
-        if not src.startswith("https://upload.wikimedia.org/"):
-            continue
-        if "/wikipedia/commons/" not in src:
+        if not allowed_commons_image_url(src):
             continue  # free files only; local enwiki (fair use) excluded
         if c["w"] and c["h"] and min(c["w"], c["h"]) < min_px:
             continue
@@ -2621,12 +2633,12 @@ def resolve_article(cfg: Config, session: requests.Session,
 
 def download_small(cfg: Config, session: requests.Session, url: str,
                    dest: str, cap_mb: int = 40) -> None:
-    host = urlparse(url).hostname or ""
-    require(host in ALLOWED_DOWNLOAD_HOSTS, "refusing image download from " + host)
+    require(allowed_commons_image_url(url), "refusing non-Commons image URL")
     cap = cap_mb * 1024 * 1024
     got = 0
     with open(dest, "wb") as out:
-        with session.get(url, stream=True, timeout=(10, 120)) as r:
+        with session.get(url, stream=True, timeout=(10, 120),
+                         allow_redirects=False) as r:
             if r.status_code != 200:
                 raise EpisodeError("image HTTP %d for %s" % (r.status_code, url))
             for chunk in r.iter_content(chunk_size=65536):
@@ -6481,6 +6493,36 @@ def cmd_selftest() -> int:
         ensure(extract_article_images(FIXTURE_HTML, 100, 2)[1]["file"]
                == "File:Infobox pic.png", "max_n cap respected")
 
+    def t_commons_thumbnails():
+        from unittest.mock import MagicMock
+
+        cfg = _selftest_config(tmp)
+        modern = FIXTURE_HTML.replace("upload.wikimedia.org", "thumb.wikimedia.org")
+        before = extract_article_images(FIXTURE_HTML, 100, 12)
+        after = extract_article_images(modern, 100, 12)
+        ensure(after == [dict(c, src=c["src"].replace("upload.", "thumb."))
+                         for c in before], "same Commons picks on both hosts")
+        url = ("https://thumb.wikimedia.org/wikipedia/commons/thumb/6/63/"
+               "BakerLibrary.jpg/1920px-BakerLibrary.jpg?utm_source=commons.wikimedia.org")
+        ensure("thumb.wikimedia.org" not in ALLOWED_DOWNLOAD_HOSTS, "audio unchanged")
+        session = MagicMock()
+        dest = os.path.join(tmp, "thumbnail.jpg")
+        for bad in (url.replace("https:", "http:"), url.replace("/commons/", "/en/"),
+                    url.replace(".org/", ".org.example/"), url.replace("/6/", "/../"),
+                    "https://upload.wikimedia.org/?path=/wikipedia/commons/"):
+            try:
+                download_small(cfg, session, bad, dest)
+            except ContractViolation:
+                continue
+            raise AssertionError("accepted non-Commons image URL")
+        session.get.assert_not_called()
+        response = session.get.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_content.return_value = [_JPEG_STUB]
+        download_small(cfg, session, url, dest)
+        ensure(session.get.call_args.kwargs.get("allow_redirects") is False,
+               "redirects cannot bypass the image host check")
+
     def t_config_validation():
         bad = os.path.join(tmp, "bad.ini")
         with open(bad, "w") as fh:
@@ -7717,6 +7759,7 @@ def cmd_selftest() -> int:
     check("derivative duplicate reconciliation", t_duplicate_reconciliation)
     check("class ranking", t_class_rank)
     check("article image extractor", t_extractor)
+    check("Commons thumbnail host and download", t_commons_thumbnails)
     check("config validation", t_config_validation)
     check("db + inventory + duration target", t_db_and_drip)
     check("multipart archive sequencing", t_multipart_ordering)
