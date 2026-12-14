@@ -4581,7 +4581,8 @@ def recorded_when(cfg: Config, row: sqlite3.Row) -> str:
                         local = parse_iso(upload).astimezone(cfg.accounting_timezone)
                     except (ValueError, OverflowError):
                         return recorded
-                    return recorded + " · uploaded " + local.strftime("%B %-d, %Y")
+                    if local.year == int(recorded):
+                        return recorded + " · uploaded to Commons " + local.strftime("%B %-d, %Y")
             if len(recorded) >= 4:
                 return recorded[:4]
         except (TypeError, ValueError):
@@ -7323,10 +7324,16 @@ def cmd_selftest() -> int:
         dates = dict(recorded_date="2005", recorded_date_precision=9,
                      first_upload_ts="2007-09-14T05:30:00Z",
                      upload_ts="2026-11-29T10:00:00Z", cm_timestamp=None)
-        ensure(recorded_when(cfg, dates) == "2005 · uploaded September 13, 2007",
+        ensure(recorded_when(cfg, dates) == "2005",
+               "omit later Commons transfers for older recordings")
+        dates.update(recorded_date="2007")
+        ensure(recorded_when(cfg, dates) == "2007 · uploaded to Commons September 13, 2007",
                "prefer first upload and use local daylight time")
-        dates.update(first_upload_ts=None, upload_ts="2026-12-14T06:30:00Z")
-        ensure(recorded_when(cfg, dates) == "2005 · uploaded December 13, 2026",
+        dates.update(recorded_date="2026", first_upload_ts=None, upload_ts="2027-01-01T06:30:00Z")
+        ensure(recorded_when(cfg, dates) == "2026 · uploaded to Commons December 31, 2026",
+               "compare years after converting to local time")
+        dates.update(recorded_date="2005", upload_ts="2005-12-14T06:30:00Z")
+        ensure(recorded_when(cfg, dates) == "2005 · uploaded to Commons December 13, 2005",
                "use upload timestamp in local standard time")
         for missing in (None, "bad"):
             dates.update(upload_ts=missing, cm_timestamp="2026-12-14T06:30:00Z")
@@ -7392,7 +7399,7 @@ def cmd_selftest() -> int:
                "fileless published row excluded from feed")
         inj = [i for i in items if "Injection" in (i.findtext("title") or "")]
         ensure(len(inj) == 1, "injection episode present exactly once")
-        year_label = "2026 · uploaded December 12, 2026"
+        year_label = "2026 · uploaded to Commons December 12, 2026"
         ensure("Recorded " + year_label in (inj[0].findtext("description") or ""),
                "feed distinguishes recording year and local upload day")
         enc = inj[0].find("enclosure")

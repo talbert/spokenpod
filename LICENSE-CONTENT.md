@@ -10,7 +10,7 @@ See the [full legal text](https://creativecommons.org/licenses/by-sa/4.0/legalco
 This covers the project's original prose, documentation, graphics, cover art,
 icons and other non-code contributions to the extent that Craig Talbert holds
 the rights to license them. For attribution, credit Craig Talbert, link to
-[SpokenPod](https://github.com/talbert/spokenpod-latrian) and the license, and
+[SpokenPod](https://github.com/talbert/spokenpod) and the license, and
 indicate changes. Share adaptations under the same license or a compatible
 license as permitted by the legal text.
 
