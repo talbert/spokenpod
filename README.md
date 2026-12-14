@@ -32,10 +32,10 @@ settings, artwork, publishing schedule and recovery checks.
   changing episode GUIDs or enclosure URLs.
 * **Static pagination**: the main site shows 25 episodes per page by default,
   with numbered newer/older navigation under `page/<number>/`.
-* **Article imagery**: for each episode, the pipeline finds the enwiki
-  article revision that was current when the recording was first uploaded,
-  extracts that revision's images (Wikimedia Commons files only), and
-  self-hosts resized copies.
+* **Article imagery** uses the linked article revision when available.
+  A precise recording date or the first Commons upload time supplies a fallback.
+  The pipeline downloads eligible Commons images and serves local copies.
+
 * **Episode artwork**: the first article image, letterboxed onto a 1400 px
   square, becomes per-episode `itunes:image` art and the MP3's cover.
 * **Chapters**: the images become evenly spaced chapters, delivered three
@@ -71,53 +71,89 @@ python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini \
   duplicates reconcile
 ```
 
-## Install
+## Install on a new host
 
-```
-sudo mkdir -p /opt/spokenpod /etc/spokenpod
-sudo install -d -o YOUR_USER /var/lib/spokenpod /var/www/podcast
-sudo cp spokenpod.py social_api.py cron-dispatch.sh /opt/spokenpod/
-sudo cp config.example.ini /etc/spokenpod/config.ini
-sudo install -d /var/www/podcast/art
-sudo install -m 0644 assets/cover-podcast.jpg /var/www/podcast/art/cover-podcast.jpg
+These steps assume a fresh Debian-style host with an existing HTTPS Apache
+site and a regular account for the pipeline. Run them from the repository
+root as that account. Use [the migration guide](MIGRATION.md) to move an
+existing show. The site-specific `deploy-latrian.sh` also changes a landing
+page and cron settings. Review it separately before considering reuse.
+
+### Set up the program and data directories
+
+```sh
+pipeline_user=$(id -un)
+sudo install -d /opt/spokenpod /etc/spokenpod
+sudo install -d -o "$pipeline_user" /var/lib/spokenpod /var/www/podcast /var/www/podcast/art
+sudo install -m 0755 spokenpod.py spokenpod_admin.py social_api.py \
+  cron-dispatch.sh prepare-backlog.sh /opt/spokenpod/
+sudo install -m 0644 assets/cover-podcast.jpg assets/favicon-16.png \
+  assets/favicon-32.png assets/apple-touch-icon.png /var/www/podcast/art/
 sudo install -m 0644 assets/favicon.ico /var/www/podcast/favicon.ico
-sudo install -m 0644 assets/favicon-16.png assets/favicon-32.png \
-  assets/apple-touch-icon.png /var/www/podcast/art/
-sudo nano /etc/spokenpod/config.ini        # title, author, contact, base URL, salt
+sudo install -o "$pipeline_user" -g www-data -m 0640 config.example.ini /etc/spokenpod/config.ini
+```
+
+The last command initializes a new configuration. It would overwrite an
+existing one. Edit `/etc/spokenpod/config.ini` before the first run.
+
+- Set `base_url` to your own HTTPS site, for example
+  `https://podcast.example.org/podcast`. The example file names the original
+  deployment. Replace its address, title, author, maintainer credit, artwork
+  and source contact with your own.
+- Choose the accounting time zone and review the content settings. The
+  dispatcher runs at fixed UTC times independently of this setting.
+- Generate a unique social salt with `openssl rand -hex 16`. Replace
+  `CHANGE_ME`, keep the file private and preserve the salt across moves.
+  The sample below includes the optional votes and comments service.
+
+### Initialize and check the installation
+
+```sh
 python3 /opt/spokenpod/spokenpod.py selftest
+python3 /opt/spokenpod/spokenpod_admin.py --selftest
 python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini init
-python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run
-```
-
-Apache (inside the existing TLS vhost):
-
-```
-sudo apt install libapache2-mod-wsgi-py3
-sudo a2enmod headers expires wsgi
-sudo cp apache-podcast.conf /etc/apache2/conf-available/podcast.conf
-sudo a2enconf podcast && sudo systemctl reload apache2
-```
-
-Votes/comments database (owned by www-data; the pipeline never writes it):
-
-```
-openssl rand -hex 16        # -> paste into [social] salt in config.ini
 sudo install -d -o www-data -g www-data /var/lib/spokenpod/social
-sudo -u www-data python3 /opt/spokenpod/social_api.py \
-     -c /etc/spokenpod/config.ini init
-sudo -u www-data python3 /opt/spokenpod/social_api.py \
-     -c /etc/spokenpod/config.ini selftest
+sudo -u www-data python3 /opt/spokenpod/social_api.py -c /etc/spokenpod/config.ini init
+sudo -u www-data python3 /opt/spokenpod/social_api.py -c /etc/spokenpod/config.ini selftest
 ```
 
-Cron (one box only; see Migration). Debian cron schedules in the machine's
-timezone and does not support per-user `CRON_TZ`, so an hourly dispatcher
-checks UTC explicitly. It refreshes every two hours and releases one batch:
+The Apache fragment includes WSGI directives for the social service.
+For a static-only site, disable the social settings, omit the social setup
+and remove the WSGI section from your local copy of the fragment.
+For a shared server, scope the configuration to the intended virtual host.
+For a dedicated server with the social service enabled, use the following.
 
+```sh
+sudo a2enmod headers expires wsgi
+sudo install -m 0644 apache-podcast.conf /etc/apache2/conf-available/podcast.conf
+sudo a2enconf podcast
+sudo apache2ctl configtest && sudo systemctl reload apache2
 ```
-17,47 * * * * /opt/spokenpod/cron-dispatch.sh \
-  >> /var/lib/spokenpod/cron.out 2>&1
-@reboot /opt/spokenpod/prepare-backlog.sh \
-  >> /var/lib/spokenpod/prepare.out 2>&1
+
+### Prepare and publish
+
+Inspect the inventory and storage estimate first. Preparation downloads and
+encodes the archive in private storage and may run for a long time.
+
+```sh
+python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini inventory
+/opt/spokenpod/prepare-backlog.sh
+```
+
+Review the proposed public URL, queue and content decisions. When ready to
+publish, run `python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini run`.
+Check the feed, episode pages, art and audio on your own domain.
+
+### Schedule one publisher
+
+Install [crontab.example](crontab.example) in the pipeline user's crontab
+on one machine. Preserve unrelated entries. Each job must occupy a single
+physical line. The dispatcher checks UTC twice an hour, refreshing every two
+hours at minute 17 and running the daily archive job at 15:47 UTC.
+
+```cron
+17,47 * * * * /opt/spokenpod/cron-dispatch.sh >> /var/lib/spokenpod/cron.out 2>&1
+@reboot /opt/spokenpod/prepare-backlog.sh >> /var/lib/spokenpod/prepare.out 2>&1
 ```
 
 ## Content review
@@ -174,13 +210,10 @@ publication dates, or audio.
 
 ## Admin console
 
-From an SSH session, run `~/spokenpod-admin` for a numbered menu covering held
-recordings, published-audit findings and their evidence, comment moderation,
-article-link disagreements and their evidence, podcast status, and guarded
-maintenance actions. Comment moderation asks for the sudo password once because
-Apache owns that database; the rest runs as the normal `talbert` account. The
-console is terminal-only and does not add an internet-facing administration
-service.
+As the pipeline user, run `python3 /opt/spokenpod/spokenpod_admin.py`.
+The terminal menu covers held recordings, audit findings, evidence, article
+links, comment moderation and maintenance. Comment moderation uses sudo to
+access the Apache account's database. The console has no public web endpoint.
 
 ## How images and chapters work (and their honest limits)
 
@@ -276,8 +309,8 @@ CLI: `pending`, `approve ID..`, `reject ID..`, `delete ID..`,
 
 ## Before submitting to Apple/Spotify
 
-1. Submit the direct source feed, not FeedBurner:
-   `https://latrian.dyndns.org/podcast/feed.xml`. A later host or URL change is
+1. Use your own direct feed, for example
+   `https://podcast.example.org/podcast/feed.xml`. A later host or URL change is
    handled with the migration procedure below while preserving every GUID.
 2. Verify the installed cover art at `art/cover-podcast.jpg` (square,
    1400-3000 px), with
@@ -289,43 +322,30 @@ CLI: `pending`, `approve ID..`, `reject ID..`, `delete ID..`,
    claiming the show. When configured, SpokenPod emits the standard
    `itunes:owner`/`itunes:email` block; the public show byline remains `author`.
 3. Validate: https://podba.se/validate/ or https://castfeedvalidator.com
-4. Submit the feed URL to Apple Podcasts Connect and Spotify for Creators;
-   everything else (Overcast, Pocket Casts, etc.) syndicates from Apple's
-   directory. Optionally add to podcastindex.org.
-5. For download stats, sign up at op3.dev and set
-   `enclosure_prefix = https://op3.dev/e/`, then `rebuild`.
+4. Submit the feed to the directories you want to use. Check each listing
+   independently before attempting a second submission.
+5. If you want download analytics, configure the optional OP3 prefix before
+   submitting. Changing the prefix later changes enclosure URLs.
 
-## Migrating to a VPS later (DigitalOcean etc.)
+## Moving an existing show
 
-Designed for. State lives in exactly two directories plus one config file.
+See [MIGRATION.md](MIGRATION.md) for the original deployment procedure and
+[Technical notes](TECHNICAL-NOTES.md) for recovery checks. Adapt account
+names and paths to your own host. Use a consistent backup of both databases,
+the complete public and staged media trees, the private configuration,
+the exact source version and the site configuration. Verify free space first.
 
-**Path A, same URL (own domain, or repoint the DynDNS record): zero
-subscriber impact.**
+Stop writers before the final transfer. Start the destination with scheduling
+disabled. Preserve the subscription URL, show GUID, item GUIDs, publication
+dates and enclosure URLs, including redirect prefixes. Test the new host and
+compare every item before enabling one scheduler. Retain the old site's
+rollback copy and keep its scheduler disabled.
 
-1. Provision a droplet (Debian/Ubuntu). The $6 tier has 25 GB disk, which
-   gets tight as the archive drains; take the 50 GB tier or attach block
-   storage.
-2. `apt install python3-requests ffmpeg python3-mutagen
-   libapache2-mod-wsgi-py3 apache2 certbot python3-certbot-apache`
-3. `rsync -a /var/lib/spokenpod/ /var/www/podcast/ /etc/spokenpod/` over,
-   plus `/opt/spokenpod` (or git pull), plus `apache-podcast.conf`.
-4. Point the domain's A record at the droplet, `certbot` for the same
-   hostname, install the cron line there, **delete the cron on latrian**
-   (single-writer rule: two crons fork the catalog).
-5. Done. Feed URL unchanged, apps never notice. Total: a couple of hours,
-   mostly rsync.
-
-**Path B, changed URL** (only if you skipped the domain): set `[migration]
-new_feed_url` on the new host and rebuild (adds `itunes:new-feed-url`), keep
-301 redirects on the old host (template in apache-podcast.conf) for 6+
-months, and update the feed URL in Apple Podcasts Connect and Spotify for
-Creators. GUIDs are stable (`spokenpod-commons-<pageid>`), so no app
-re-downloads or duplicates episodes.
-
-Do not use FeedBurner as the canonical URL. Google retained core feed
-management after its 2021 reduction, but FeedBurner rejects source feeds over
-1 MB and does not host podcast media. This unbounded 2,660-episode archive will
-outgrow that feed limit, while every MP3 request still reaches the origin.
+If the feed must move, plan permanent redirects, configure the
+`[migration]` setting `new_feed_url` where applicable, rebuild and verify the
+feed, then update the relevant directories. Keep old links working. Stable
+identifiers reduce duplicate risk but individual clients may still download
+files again.
 
 ## Operations
 
