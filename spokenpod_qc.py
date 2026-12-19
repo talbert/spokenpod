@@ -9,24 +9,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
+import spokenpod_store as store
+from spokenpod_store import read, save
 import time
-
-
-def read(cfg, key):
-    try:
-        data = json.loads((Path(cfg.data_dir) / "quality" / (key + ".json")).read_text())
-        return data if isinstance(data, dict) else {}
-    except (ValueError, OSError):
-        return {}
-
-
-def save(cfg, key, data):
-    folder = Path(cfg.data_dir) / "quality"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as f:
-        json.dump(dict(data, checked=int(time.time())), f, allow_nan=False)
-    os.replace(f.name, folder / (key + ".json"))
 
 
 def audio_metrics(stderr, duration):
@@ -274,7 +259,7 @@ MAYBE_TTS = "Possible text-to-speech"
 
 
 def speech_signal(row):
-    """Return review group and source evidence. Only explicit attribution gates publication."""
+    """Return review group and source evidence. Both levels require listening review."""
     data = dict(row)
 
     def clean(value):
@@ -319,6 +304,8 @@ def speech_signal(row):
         match = credit.search(value)
         if match and not re.search(r"\b(?:not|never|without|isn t|wasn t)\b", value):
             return TTS, field + " credits " + match.group()
+    if re.search(r"\bgenerated with wikisiniar using (?:the )?microsoft \w+ voice\b", description):
+        return TTS, "Description identifies Wikisiniar and Microsoft synthetic voice"
     if re.search(r"\b(?:tts|text to speech|speech synthesis|elevenlabs|wikitts)\b", artist):
         return MAYBE_TTS, "Check synthesis reference in artist credit"
     if re.search(r"texttospeech|text to speech of |\b(?:tts|ai voice|piper tts|dectalk|sonitranslate)\b", filename):
@@ -337,20 +324,35 @@ def commons_speech(page):
                               commons_categories_json=[c["title"] for c in page.get("categories", [])]))
 
 
+def record_speech(cfg, page, pageid, positive_only=False):
+    """Inspect raw credits before reader cleanup. Partial rechecks cannot clear prior evidence."""
+    if not page.get("imageinfo") or not page.get("title"):
+        return
+    signal = commons_speech(page)
+    if signal[0] or not positive_only:
+        save(cfg, "speech", dict(results={str(pageid): dict(at=time.time(), signal=signal)}))
+
+
 def speech_batch(sp, cfg, session, rows):
     """Revisit older catalog rows, including those with incomplete stored credits."""
-    state = read(cfg, "speech").get("results", {})
     now = time.time()
-    due = [str(r["pageid"]) for r in rows
-           if now - state.get(str(r["pageid"]), {}).get("at", 0) > 30 * 86400]
+    fresh = {r[0] for r in store.connection(cfg).execute(
+        "SELECT pageid FROM speech_detection WHERE checked>=?", (now - 30 * 86400,))}
+    due = [str(r["pageid"]) for r in rows if r["pageid"] not in fresh]
     if due:
         data = sp.api_get(session, cfg.commons_api, dict(
             action="query", prop="imageinfo|categories", cllimit="max", iiprop="extmetadata",
             iiextmetadatafilter="Artist|ImageDescription", pageids="|".join(due[:25])))
-        for page in data["query"]["pages"]:
-            if page.get("pageid"):
-                state[str(page["pageid"])] = dict(at=now, signal=commons_speech(page))
-        save(cfg, "speech", dict(results=state))
+        updates = {str(page["pageid"]): dict(at=now, signal=commons_speech(page))
+                   for page in data["query"]["pages"] if page.get("pageid") and not page.get("missing")}
+        save(cfg, "speech", dict(results=updates))
+
+
+def combined_speech(row, cached):
+    group, reason = speech_signal(row)
+    if cached and (cached[0] == TTS or not group):
+        return tuple(cached)
+    return group, reason
 
 
 def dashboard(cfg, rows):
@@ -360,10 +362,8 @@ def dashboard(cfg, rows):
     public = [r for r in rows if r["status"] == "published"]
     evidence = read(cfg, "speech").get("results", {})
     for r in rows:
-        group, reason = speech_signal(r)
         cached = evidence.get(str(r["pageid"]), {}).get("signal")
-        if cached and (cached[0] == TTS or not group):
-            group, reason = cached
+        group, reason = combined_speech(r, cached)
         if group:
             groups[group].append("#%s [%s] %s | %s" % (
                 r["pageid"], r["status"], r["commons_title"], reason))
@@ -466,7 +466,7 @@ def category_batch(sp, cfg, session, rows, budget=4):
                 known = {sp.article_key(r["commons_title"].split(":", 1)[-1]) for r in rows}
                 missing = {k: v for k, v in files.items() if sp.article_key(k) not in known}
                 save(cfg, "category", dict(total=len(files), missing=missing))
-            (Path(cfg.data_dir) / "quality" / "category-pending.json").unlink(missing_ok=True)
+            store.remove(cfg, "category-pending")
             return
         save(cfg, "category-pending", dict(cursor=cursor, files=files))
 

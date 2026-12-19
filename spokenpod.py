@@ -1260,6 +1260,7 @@ def db_connect(cfg: Config) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
+    qc.store.migrate(conn, cfg.data_dir)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(episodes)")}
     for name, decl in (("source_duration_s", "REAL"),
                        ("archive_order", "INTEGER"),
@@ -2773,6 +2774,7 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     infos = page.get("imageinfo") or []
     if not infos:
         raise EpisodeError("no imageinfo for pageid %d" % pageid)
+    qc.record_speech(cfg, page, pageid)
     ii = infos[0]  # newest version: what we download
     proof = conn.execute("SELECT sha1,license FROM archive_sources WHERE pageid=?", (pageid,)).fetchone()
     if proof and proof["sha1"] != (ii.get("sha1") or "").lower():
@@ -2908,7 +2910,7 @@ def refresh_article_association_for_publish(
             "guprop": "url|namespace", "gunamespace": "0", "gulimit": "500",
             "clshow": "!hidden", "cllimit": "max",
             "iiprop": "extmetadata|sha1", "iilimit": "1",
-            "iiextmetadatafilter": "ImageDescription|DateTimeOriginal"})
+            "iiextmetadatafilter": "Artist|ImageDescription|DateTimeOriginal"})
     except EpisodeError as exc:
         log.warning("article association recheck failed for %s: %s",
                     row["commons_title"], exc)
@@ -2917,6 +2919,7 @@ def refresh_article_association_for_publish(
     if not pages or pages[0].get("missing"):
         return row
     page = pages[0]
+    qc.record_speech(cfg, page, pageid, positive_only=True)
     commons_categories = sorted({
         cat.get("title", "") for cat in page.get("categories", [])
         if cat.get("title")}, key=str.casefold)
@@ -3112,8 +3115,6 @@ def exclude_ineligible_source(cfg: Config, conn: sqlite3.Connection,
     reason = non_article_source_reason(row)
     if reason:
         flag = reason if reason == "Wikipedia audio template" else "Pronunciation clip: " + reason
-    elif cfg.exclude_speech_synthesis and (reason := speech_synthesis_source_reason(row)):
-        flag = "Synthetic speech source: " + reason
     else:
         return False
     now = iso(utcnow())
@@ -3140,6 +3141,50 @@ def _json_evidence(value: Any) -> List[Dict[str, Any]]:
         return [item for item in result if isinstance(item, dict)]
     except (TypeError, ValueError):
         return []
+
+
+def speech_review(cfg, conn, row):
+    """An unrelated prior approval cannot release newly flagged audio."""
+    if not cfg.exclude_speech_synthesis or row["status"] in (ST_PUBLISHED, ST_EXCLUDED, ST_DUPLICATE):
+        return None
+    cached = conn.execute(
+        "SELECT classification,reason FROM speech_detection WHERE pageid=?",
+        (row["pageid"],)).fetchone()
+    group, reason = qc.combined_speech(row, cached)
+    if not group:
+        return None
+    evidence = dict(source="Speech synthesis", term=group, severity="review",
+                    count=1, detail=group + ": " + reason, sha1=row["sha1"])
+    if (row["sha1"] and row["content_review"] in (REVIEW_APPROVED_CLEAN, REVIEW_APPROVED_EXPLICIT)
+            and evidence in _json_evidence(row["content_evidence_json"])):
+        return None
+    return evidence
+
+
+def hold_speech(conn, row, evidence):
+    """Keep the private MP3 and its queue position. Preserve unrelated flags."""
+    flags = list(dict.fromkeys([evidence["detail"]] + _review_flags(row)))
+    items = [evidence] + [x for x in _json_evidence(row["content_evidence_json"])
+                          if x.get("source") != "Speech synthesis"]
+    now = iso(utcnow())
+    with conn:
+        return conn.execute(
+            "UPDATE episodes SET status=?,content_review=?,content_flags_json=?,"
+            " content_evidence_json=?,reviewed_at=?,updated_at=? WHERE pageid=? AND status=?",
+            (ST_REVIEW, REVIEW_PENDING, json.dumps(flags), json.dumps(items), now, now,
+             row["pageid"], ST_PREPARED)).rowcount
+
+
+def hold_prepared_speech(cfg, conn):
+    """Filter the entire pool before selection, including cached clean decisions."""
+    if not cfg.exclude_speech_synthesis:
+        return 0
+    held = 0
+    for row in conn.execute("SELECT * FROM episodes WHERE status=?", (ST_PREPARED,)).fetchall():
+        evidence = speech_review(cfg, conn, row)
+        if evidence:
+            held += hold_speech(conn, row, evidence)
+    return held
 
 
 def _association_issues(row: sqlite3.Row) -> List[str]:
@@ -3500,17 +3545,20 @@ def screen_episode_content(cfg: Config, session: requests.Session,
     row = conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
     require(row is not None, "content screen called for unknown pageid %d" % pageid)
     if not cfg.review_enabled:
+        speech = speech_review(cfg, conn, row)
+        if speech and hold_speech(conn, row, speech):
+            return conn.execute("SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
         return row
     row = refresh_article_association_for_publish(cfg, session, conn, pageid)
     # The recheck can supply a description missing from a prepared record.
     if exclude_ineligible_source(cfg, conn, row):
         return conn.execute(
             "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
-    if row["content_review"] in (REVIEW_APPROVED_CLEAN,
-                                  REVIEW_APPROVED_EXPLICIT) and \
-            row["association_audit"] != ASSOCIATION_NEEDS_REVIEW:
+    speech = speech_review(cfg, conn, row)
+    if (not speech and row["content_review"] in (REVIEW_APPROVED_CLEAN, REVIEW_APPROVED_EXPLICIT)
+            and row["association_audit"] != ASSOCIATION_NEEDS_REVIEW):
         return row
-    if (row["content_review"] == REVIEW_AUTO_CLEAN and not force
+    if (not speech and row["content_review"] == REVIEW_AUTO_CLEAN and not force
             and row["content_scanned_at"]):
         return row
 
@@ -3519,6 +3567,9 @@ def screen_episode_content(cfg: Config, session: requests.Session,
     if rendered_holder is not None:
         rendered_holder["metadata_checked"] = "1"
     flags = list(result["flags"])
+    if speech:
+        flags.insert(0, speech["detail"])
+        result["evidence"].append(speech)
     if (archive_review_duration_s is not None
             and needs_archive_duration_review(
                 cfg, row, archive_review_duration_s)):
@@ -4271,7 +4322,11 @@ def publish_prepared(cfg: Config, session: requests.Session,
             cfg, conn, apply=True, only_pageid=pageid)
         row = conn.execute(
             "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
-        if row["status"] == ST_DUPLICATE:
+        if row["status"] != ST_PREPARED:
+            return False
+        speech = speech_review(cfg, conn, row)
+        if speech:
+            hold_speech(conn, row, speech)
             return False
         staged, public = _media_paths(cfg, row)
         if os.path.isfile(staged):
@@ -4500,6 +4555,7 @@ def select_and_publish(cfg: Config, session: requests.Session,
     recover_stale_preparing(cfg, conn)
     recover_missing_prepared(cfg, conn)
 
+    stats["held"] += hold_prepared_speech(cfg, conn)
     for pid in pick_new_uploads(cfg, conn):
         if process_episode(cfg, session, conn, pid):
             stats["new_published"] += 1
@@ -5727,6 +5783,7 @@ def cmd_refresh(cfg: Config) -> int:
     render_feed(cfg, conn)
     try:
         qc.refresh(sys.modules[__name__], cfg, session, conn)
+        stats["held"] += hold_prepared_speech(cfg, conn)
     except Exception as exc:
         log.warning("quality checks deferred: %s", exc)
     try:
@@ -6137,6 +6194,21 @@ def cmd_review(cfg: Config, action: str, pageid: int = 0,
     if action == "approve":
         if row["status"] != ST_REVIEW:
             raise FatalError("episode %d is not awaiting review" % pageid)
+        # A catalog sweep may have held the audio before the regular content screen.
+        # Never let a speech decision silently approve unrelated content findings.
+        if (cfg.review_enabled and not row["content_scanned_at"]
+                and any(x.get("source") == "Speech synthesis"
+                        for x in _json_evidence(row["content_evidence_json"]))):
+            old_flags = _review_flags(row)
+            try:
+                row = screen_episode_content(
+                    cfg, build_session(cfg), conn, pageid, force=True,
+                    archive_review_duration_s=archive_review_durations(conn, [row]).get(pageid))
+            except (EpisodeError, requests.RequestException, OSError) as exc:
+                raise FatalError("Speech review remains pending: %s" % exc) from exc
+            if row["status"] != ST_REVIEW or set(_review_flags(row)) - set(old_flags):
+                print("Screening updated the recording. Review its current status and findings.")
+                return 1
         require(explicit is not None, "approval needs an explicit/clean choice")
         review = (REVIEW_APPROVED_EXPLICIT if explicit
                   else REVIEW_APPROVED_CLEAN)

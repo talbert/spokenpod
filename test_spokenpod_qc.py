@@ -92,8 +92,8 @@ class Quality(unittest.TestCase):
         self.assertEqual(qc.text_record(self.cfg, r)["match"], 63)
         r["rev_id"] = 5
         self.assertFalse(qc.text_record(self.cfg, r))
-        (Path(self.cfg.data_dir) / "quality/text-3.json").write_text("[")
-        self.assertEqual(qc.read(self.cfg, "text-3"), {})
+        self.assertFalse((Path(self.cfg.data_dir) / "quality/text-3.json").exists())
+        self.assertEqual(qc.read(self.cfg, "text-3")["match"], 63)
 
     def test_synthesis_evidence(self):
         for row in [

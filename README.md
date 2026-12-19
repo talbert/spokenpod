@@ -14,10 +14,9 @@ settings, artwork, publishing schedule and recovery checks.
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
   genuinely new uploads promptly. One daily `run` uses a persistent runtime
   balance to average about 30 minutes per Mountain calendar day.
-  Requires `spokenpod_qc.py` and `spokenpod_discovery.py` alongside the main script.
-* `spokenpod_qc.py` performs recording checks and stores private JSON results
-  in the configured data directory under `quality/`. Keep these records with
-  the database when backing up the service.
+  Requires `spokenpod_store.py`, `spokenpod_qc.py` and `spokenpod_discovery.py` alongside the main script.
+* `spokenpod_qc.py` performs recording checks. `spokenpod_store.py` keeps
+  their results and discovery decisions in the private SQLite catalog.
 * `social_api.py`, a small WSGI app for votes and comments. Optional: the
   site hides those widgets automatically when the API is absent.
 * `spokenpod_admin.py` provides a terminal menu for inspecting the catalog,
@@ -88,7 +87,7 @@ page and cron settings. Review it separately before considering reuse.
 pipeline_user=$(id -un)
 sudo install -d /opt/spokenpod /etc/spokenpod
 sudo install -d -o "$pipeline_user" /var/lib/spokenpod /var/www/podcast /var/www/podcast/art
-sudo install -m 0755 spokenpod.py spokenpod_discovery.py spokenpod_qc.py spokenpod_admin.py social_api.py \
+sudo install -m 0755 spokenpod.py spokenpod_store.py spokenpod_discovery.py spokenpod_qc.py spokenpod_admin.py social_api.py \
   cron-dispatch.sh prepare-backlog.sh /opt/spokenpod/
 sudo install -m 0644 assets/cover-podcast.jpg assets/favicon-16.png \
   assets/favicon-32.png assets/apple-touch-icon.png /var/www/podcast/art/
@@ -226,6 +225,41 @@ The terminal menu covers held recordings, audit findings, evidence, article
 links, comment moderation and maintenance. Comment moderation uses sudo to
 access the Apache account's database. The console has no public web endpoint.
 
+### Quality storage and upgrades
+
+Quality data lives in `spokenpod.db` alongside the episodes. Back up the live
+database with SQLite's backup API or the SQLite CLI `.backup` command. Keep
+the MP3s and site assets in the existing media backup.
+
+Before upgrading, stop concurrent workers and close the admin console. Save a
+copy of the database and the old `quality/` directory. Install the modules
+together. The first catalog open imports legacy records in a single transaction
+and verifies each value. Invalid input rolls back the import. Once the
+`migration-v1` entry exists in `quality_state`, old files are ignored. Move
+them to the backup after verification. Restore the database, old scripts and
+JSON directory together if reverting the upgrade.
+
+| Table | Contents |
+| --- | --- |
+| `audio_quality` | Loudness, peak, dynamic range, silence and flags per recording |
+| `speech_detection` | Commons check time, classification and reason per recording |
+| `article_comparisons` | Historical and current revisions, similarity and artwork checks |
+| `revision_audits` | Automated audits and individual revision review notes |
+| `discovery_candidates` | File-level results keyed by discovery source and Commons ID |
+| `discovery_reviews` | Durable Wikidata decisions keyed by recording, item and hash |
+| `quality_state` | Inventory snapshots, resumable scan cursors and migration marker |
+
+Columns expose the common report fields. The evidence column preserves
+structured details, including source signatures. The episodes table holds
+publication status and moderation decisions. To see the stored speech findings:
+
+```sql
+SELECT pageid, commons_title, status, classification, reason
+FROM speech_detection JOIN episodes USING (pageid)
+WHERE classification <> ''
+ORDER BY status, pageid;
+```
+
 ### Quality control
 
 Choose **6. Quality control** to review issues by type, then filter by episode
@@ -237,8 +271,12 @@ control action publishes a recording.
   status and evidence. It checks stored metadata and revisits up to 25 catalog
   files per refresh on a 30-day cycle. Flagged Commons discoveries appear
   outside the ordinary lead lists. These are metadata checks. Unmarked audio
-  can still be synthetic. Only explicit evidence in source screening is
-  eligible for automatic exclusion when `exclude_speech_synthesis` is enabled.
+  can still be synthetic. With `exclude_speech_synthesis` enabled, both
+  definite and possible synthesis pause in Content moderation. The same
+  check protects immediate uploads and the daily archive selection. Approving
+  a held recording applies to its reviewed audio hash and evidence. A different
+  hash or changed finding requires review again. Unrelated approvals do not
+  bypass this check. Existing published and excluded files stay unchanged.
 * **Revision evidence.** The publisher checks recording-template identifiers
   and direct recording links against English Wikipedia's article title,
   namespace and media upload timestamp. Conflicting links and comparison URLs
@@ -316,7 +354,7 @@ control action publishes a recording.
   issues and newer recordings. File renames can cause false positives.
 
 Run `python3 -m unittest discover` from the
-checkout for offline checks. Deploy the pipeline, admin, discovery and QC
+checkout for offline checks. Deploy the pipeline, admin, discovery, storage and QC
 modules together. The existing refresh schedule performs
 the checks without another daemon or public admin endpoint.
 
@@ -465,9 +503,9 @@ files again.
   audit-published` performs the report-only retrospective audit.
 * `refresh` scans Commons, immediately publishes new uploads, runs the bounded
   30-day late-link repair queue, and re-renders outputs without advancing the
-  archive drip. By default, unmistakable WikiTTS/TTSReader recordings are
-  excluded even if Commons places them directly in the broad spoken-English
-  category; set `[source] exclude_speech_synthesis = false` to opt in.
+  archive drip. By default, recordings flagged for synthetic speech wait for
+  moderation. Setting `[source] exclude_speech_synthesis = false` disables
+  new speech holds without changing previously recorded decisions.
 * `run` does everything `refresh` does, charges one
   `target_minutes_per_day` against the persistent runtime balance, and selects
   prepared archive recordings only when the balance is negative. New uploads
