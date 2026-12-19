@@ -1,5 +1,6 @@
 """Verify recordings outside the Commons categories and enroll archive works."""
 import random
+import time
 import re
 from urllib.parse import unquote
 
@@ -33,7 +34,7 @@ def verify(sp, cfg, session, batch, catalog):
     if not batch:
         return
     articles = sp.api_get(session, cfg.enwiki_api, dict(
-        action="query", prop="revisions", rvprop="content|ids", rvslots="main",
+        action="query", prop="revisions|pageprops", ppprop="wikibase_item", rvprop="content|ids", rvslots="main",
         redirects="1", titles="|".join(dict.fromkeys(i["article"] for i in batch))))["query"]
     files = sp.api_get(session, cfg.commons_api, dict(
         action="query", prop="imageinfo|categories", cllimit="max", redirects="1",
@@ -51,7 +52,11 @@ def verify(sp, cfg, session, batch, catalog):
         index = catalog.get(sp.article_key(name), [])
         listed = len(index) == 1 and sp.article_key(index[0]["article"]) == sp.article_key(title)
         linked = (name[:1].upper() + name[1:]).replace("_", " ") in names
-        if not linked and not listed:
+        qid = item.get("wikidata")
+        if qid and (article.get("pageprops", {}).get("wikibase_item") != qid
+                    or page["title"] != "File:" + name.replace("_", " ")):
+            continue
+        if not linked and not listed and not qid:
             continue
         info = page["imageinfo"][0]
         ext = info.get("extmetadata") or {}
@@ -59,7 +64,7 @@ def verify(sp, cfg, session, batch, catalog):
         def plain(key):
             return sp.strip_html(ext.get(key, {}).get("value", ""), max_len=5000)
 
-        yield dict(pid=page["pageid"], file=page["title"], article=article["title"],
+        yield dict(pid=page["pageid"], wikidata=qid, file=page["title"], article=article["title"],
                    revision=revision["revid"], listed=listed, linked=linked,
                    multiple=len(names) > 1, sha=(info.get("sha1") or "").lower(),
                    duration=info.get("duration", 0), size=info.get("size", 0),
@@ -69,8 +74,17 @@ def verify(sp, cfg, session, batch, catalog):
 
 
 def eligible(sp, item, sampled=False):
-    """Automatic enrollment needs independent corroboration. Samples can confirm index-only leads."""
-    if not (item["linked"] or item["listed"]) or item["signal"][0] or item["multiple"]:
+    """A Wikidata statement alone never qualifies an automatic import."""
+    if item.get("wikidata") and not sampled:
+        return False
+    return media_checks(sp, item, sampled)
+
+
+def media_checks(sp, item, manual=False):
+    """Check source facts without treating a review lead as already listened to."""
+    if item.get("wikidata") and not wikidata_prose(sp, item):
+        return False
+    if not (item["linked"] or item["listed"] or item.get("wikidata")) or item["signal"][0] or item["multiple"]:
         return False
     if not (re.fullmatch(r"[a-f0-9]{40}", item["sha"]) and item["size"] > 0
             and item["mime"].startswith(("audio/", "application/ogg"))
@@ -81,7 +95,7 @@ def eligible(sp, item, sampled=False):
     if re.search(r"\b(?:pronunciation|excerpt|lead section|introduction only|part \d+|"
                  r"summary only|trailer|sample clip)\b", item["file"] + " " + description, re.I):
         return False
-    if sampled:
+    if manual:
         return True
     return bool(item["linked"] and item["listed"] and item["artist"]
                 and item["duration"] >= 90 and "wikipedia" in description.casefold()
@@ -127,6 +141,9 @@ def enroll(sp, cfg, conn, records, sampled=False):
                 "sha1,license,sampled,checked) VALUES(?,?,?,?,?,?,?,?,?)",
                 (item["pid"], item["article"], item["revision"], item["linked"], item["listed"],
                  item["sha"], item["license"], sampled, now))
+            if item.get("wikidata"):
+                conn.execute("INSERT INTO archive_wikidata(pageid,item,checked) VALUES(?,?,?)",
+                             (item["pid"], item["wikidata"], now))
             known.update(keys)
             works.update((work, work_key(sp, item["file"])))
             added.append(item["pid"])
@@ -190,3 +207,72 @@ def preserve_reference(sp, conn, pageid, resolution):
     elif sp.article_key(resolution["article"]) != sp.article_key(title):
         evidence["issues"].append("Archive reference names " + title)
         resolution["audit"] = sp.ASSOCIATION_NEEDS_REVIEW
+
+
+def wikidata_prose(sp, item):
+    """P989 also describes poems, books, speeches and pronunciation files."""
+    description = sp.article_key(unquote(item["description"]))
+    return bool(re.fullmatch(r"Q[1-9][0-9]*", item["wikidata"])
+                and item["artist"] and "wikipedia" in description
+                and sp.article_key(item["article"]) in description
+                and re.search(r"\b(?:reading|recorded audio|spoken|narration|read by|audio recording)\b",
+                              description)
+                and not re.search(r"\b(?:simple english|simple en|audiobook|librivox|"
+                                  r"generated with|generated by|synthetic voice|tts|ai voice)\b",
+                                  description + " " + sp.article_key(item["file"])))
+
+
+def wikidata_queue(sp, cfg, session, conn):
+    catalog = sp.wikidata_audio_catalog(cfg, session)
+    if not catalog:
+        raise sp.EpisodeError("Empty Wikidata audio catalog")
+    known = {sp.article_key(r[0].removeprefix("File:"))
+             for r in conn.execute("SELECT commons_title FROM episodes")}
+    queue = []
+    for key, candidates in sorted(catalog.items()):
+        if key in known:
+            continue
+        mappings = {(r["file"], r["article"], r["item"]) for r in candidates}
+        if len(mappings) != 1:
+            continue
+        name, title, qid = mappings.pop()
+        if (name and title and re.fullmatch(r"Q[1-9][0-9]*", qid)
+                and "|" not in name + title and len(title) < 256):
+            queue.append(dict(file=name, article=title, wikidata=qid))
+    return queue
+
+
+def wikidata_refresh(sp, cfg, session, conn, budget=2):
+    """Check English P989 weekly, keeping the previous lead list until a pass completes."""
+    if time.time() - qc.read(cfg, "wikidata-leads").get("checked", 0) < 7 * 86400:
+        return
+    pending = qc.read(cfg, "wikidata-pending")
+    if not pending or pending["offset"] >= len(pending["queue"]):
+        pending = dict(queue=wikidata_queue(sp, cfg, session, conn), offset=0, results={})
+    hashes = {r[0] for r in conn.execute("SELECT sha1 FROM episodes WHERE sha1 IS NOT NULL")}
+    works = {work_key(sp, v) for row in conn.execute(
+        "SELECT commons_title,episode_title,article_title,recorded_article_title FROM episodes")
+        for v in row if v}
+    for _ in range(budget):
+        batch = pending["queue"][pending["offset"]:pending["offset"] + 10]
+        if batch:
+            for entry in verify(sp, cfg, session, batch, {}):
+                if (entry["sha"] not in hashes and work_key(sp, entry["article"]) not in works
+                        and work_key(sp, entry["file"]) not in works
+                        and media_checks(sp, entry, manual=True)):
+                    pending["results"][str(entry["pid"])] = entry
+            pending["offset"] += len(batch)
+            qc.save(cfg, "wikidata-pending", pending)
+        if pending["offset"] >= len(pending["queue"]):
+            qc.save(cfg, "wikidata-leads", dict(results=pending["results"], scanned=pending["offset"]))
+            return
+
+
+def reviewed_wikidata(sp, cfg, session, conn, pageid, qid, sha):
+    """Revalidate a listened-to recording against the current catalog and reviewed bytes."""
+    candidates = [x for x in wikidata_queue(sp, cfg, session, conn) if x["wikidata"] == qid]
+    for i in range(0, len(candidates), 10):
+        for item in verify(sp, cfg, session, candidates[i:i+10], {}):
+            if item["pid"] == pageid and item["sha"] == sha and eligible(sp, item, sampled=True):
+                return item
+    raise sp.EpisodeError("No matching reviewed Wikidata recording")

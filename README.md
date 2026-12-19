@@ -271,19 +271,40 @@ episode, changes the audio, or publishes an outside recording.
   signals, multipart links, title collisions and duplicate hashes block
   automatic enrollment. Review other candidates individually.
 
-  The archive_sources table records provenance. Its reference revision proves
-  the article link at discovery time and is separate from the recording's
+  The `archive_sources` table records provenance. Its reference revision
+  identifies the article at discovery time and is separate from the recording's
   historical revision. Category removal leaves these archive entries in place.
   Changes in file hash or license stop preparation. Run the normal private
   `prepare` command for bulk imports. Refresh prepares up to one queued work
   when recovered files are waiting and the private worker is idle.
   Center-out ordering and the existing runtime balance govern release.
+* **Wikidata listening review.** A separate weekly check uses P989 statements
+  qualified as English (P407 / Q1860). It ignores deprecated statements and
+  ambiguous mappings. Each refresh verifies up to 20 files against Commons
+  metadata and the English article's Wikidata item. The previous report stays
+  visible while a new scan runs. Narration evidence, file type, duration,
+  license, synthesis signals and duplicates are checked before listing leads.
+  P989 can also point to a reading of the work an article describes.
+
+  In admin option 6, open **Wikidata listening review**. Listen to the entire
+  Commons file, compare it with the historical article and verify the reader
+  and license. To queue an accepted file, use the Commons page ID, Wikidata
+  item ID and reviewed SHA-1 shown in the report.
+
+  ```sh
+  python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini import-reviewed PAGEID QID SHA1
+  ```
+
+  The command rechecks the mapping and exact audio hash and records the item
+  in `archive_wikidata`. It only adds an archive entry. Normal screening,
+  duration review and the daily budget still apply.
 * **Artwork and credits.** Review missing covers with available candidates,
   stored image filenames absent from the recorded revision, possible reader
   issues and newer recordings. File renames can cause false positives.
 
-Run `python3 test_spokenpod_qc.py` from the checkout for offline checks.
-Deploy the three Python files together. The existing refresh schedule performs
+Run `python3 -m unittest test_spokenpod_qc test_spokenpod_discovery` from the
+checkout for offline checks. Deploy the pipeline, admin, discovery and QC
+modules together. The existing refresh schedule performs
 the checks without another daemon or public admin endpoint.
 
 ## How images and chapters work (and their honest limits)

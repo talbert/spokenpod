@@ -1205,6 +1205,10 @@ CREATE TABLE IF NOT EXISTS archive_sources (
     listed INTEGER NOT NULL, sha1 TEXT NOT NULL, license TEXT NOT NULL,
     sampled INTEGER NOT NULL, checked TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS archive_wikidata (
+    pageid INTEGER PRIMARY KEY REFERENCES archive_sources(pageid) ON DELETE CASCADE,
+    item TEXT NOT NULL, checked TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS content_category_cache (
     wiki        TEXT NOT NULL,
@@ -2300,6 +2304,7 @@ def wikidata_audio_catalog(
     query = """
 SELECT ?item ?audio ?article ?recordingDate ?datePrecision WHERE {
   ?item p:P989 ?statement.
+  FILTER NOT EXISTS { ?statement wikibase:rank wikibase:DeprecatedRank }
   ?statement ps:P989 ?audio;
              pq:P407 wd:Q1860.
   OPTIONAL {
@@ -2335,6 +2340,7 @@ SELECT ?item ?audio ?article ?recordingDate ?datePrecision WHERE {
         elif normalized and precision == 10:
             normalized = normalized[:7]
         item = {
+            "file": filename,
             "item": binding.get(
                 "item", {}).get("value", "").rsplit("/", 1)[-1],
             "article": title, "recorded_date": normalized,
@@ -5727,6 +5733,10 @@ def cmd_refresh(cfg: Config) -> int:
         discovery.refresh(sys.modules[__name__], cfg, session, conn)
     except Exception as exc:
         log.warning("archive discovery deferred: %s", exc)
+    try:
+        discovery.wikidata_refresh(sys.modules[__name__], cfg, session, conn)
+    except Exception as exc:
+        log.warning("Wikidata discovery deferred: %s", exc)
     render_site(cfg, conn)
     # Keep private archive preparation moving even between bulk runs.
     if conn.execute(
@@ -8044,6 +8054,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("status", "show catalog counts and the upcoming drip"),
             ("selftest", "offline smoke test (no network, uses a temp dir)")]:
         sub.add_parser(name, help=hlp)
+    wd = sub.add_parser("import-reviewed", help="queue a listened-to English Wikidata recording")
+    wd.add_argument("pageid", type=int, help="Commons file ID")
+    wd.add_argument("item", help="Wikidata QID")
+    wd.add_argument("sha1", help="SHA-1 of the exact reviewed audio file")
     prep = sub.add_parser("prepare", help="privately transcode archive recordings")
     prep.add_argument("--limit", type=int, default=0,
                       help="maximum recordings this invocation (0 = all)")
@@ -8108,6 +8122,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     setup_logging(cfg, args.verbose)
     try:
+        if args.command == "import-reviewed":
+            lock = acquire_lock(cfg)
+            conn = db_connect(cfg)
+            app = sys.modules[__name__]
+            try:
+                item = discovery.reviewed_wikidata(
+                    app, cfg, build_session(cfg), conn, args.pageid, args.item, args.sha1)
+            except EpisodeError as exc:
+                raise FatalError(str(exc)) from exc
+            if not discovery.enroll(app, cfg, conn, [item], sampled=True):
+                raise FatalError("Recording is already represented or ineligible")
+            print("Queued archive recording #%d" % args.pageid)
+            return 0
         if args.command == "prepare":
             if args.limit < 0:
                 raise FatalError("prepare --limit must be zero or positive")

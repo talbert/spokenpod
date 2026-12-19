@@ -1,5 +1,6 @@
 """Offline checks for independent archive discovery."""
 import sqlite3
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -68,6 +69,58 @@ class Discovery(unittest.TestCase):
             result, = d.verify(sp, self.cfg, None, [dict(file="Foo.ogg", article="Foo")], cat)
         self.assertTrue(result["linked"] and result["listed"])
         self.assertEqual(result["revision"], 21)
+
+    def test_wikidata_manual_gate(self):
+        entry = dict(self.item, linked=False, listed=False, wikidata="Q51",
+                     description="Recorded audio of the article https://en.wikipedia.org/wiki/Foo")
+        self.assertEqual(d.enroll(sp, self.cfg, self.conn, [entry]), [])
+        for change in [dict(description="A poem"), dict(description="Reading of Wikipedia Foo generated with AI"),
+                       dict(signal=["Text-to-speech", "TTS"]), dict(duration=1),
+                       dict(description="Reading of Wikipedia Bar"), dict(artist="")]:
+            self.assertFalse(d.eligible(sp, dict(entry, **change), sampled=True))
+        with patch.object(d, "wikidata_queue", return_value=[entry]), patch.object(
+                d, "verify", return_value=[entry]):
+            with self.assertRaises(sp.EpisodeError):
+                d.reviewed_wikidata(sp, self.cfg, None, self.conn, 3, "Q51", "a"*40)
+            self.assertEqual(d.reviewed_wikidata(sp, self.cfg, None, self.conn, 3, "Q51", "f"*40), entry)
+        self.assertEqual(d.enroll(sp, self.cfg, self.conn, [entry], sampled=True), [3])
+        self.assertEqual(self.conn.execute("SELECT item FROM archive_wikidata").fetchone()[0], "Q51")
+
+    def test_wikidata_queue(self):
+        a = dict(file="Foo.ogg", article="Foo", item="Q51")
+        catalog = {"foo.ogg": [a], "bar.ogg": [dict(a, article=None)],
+                   "two.ogg": [a, dict(a, item="Q52")]}
+        with patch.object(sp, "wikidata_audio_catalog", return_value=catalog):
+            queue = d.wikidata_queue(sp, self.cfg, None, self.conn)
+        self.assertEqual(queue, [dict(file="Foo.ogg", article="Foo", wikidata="Q51")])
+        article = dict(title="Foo", ns=0, pageprops=dict(wikibase_item="Q52"),
+                       revisions=[dict(revid=29, slots=dict(main=dict(content="text")))])
+        file = dict(title="File:Foo.ogg", pageid=3, imageinfo=[dict(duration=80)])
+        with patch.object(sp, "api_get", side_effect=[dict(query=dict(pages=[p])) for p in (article, file)]):
+            self.assertFalse(list(d.verify(sp, self.cfg, None, queue, {})))
+
+    def test_wikidata_refresh(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.cfg.data_dir = folder
+            item = dict(self.item, linked=False, listed=False, wikidata="Q51")
+            with patch.object(d, "wikidata_queue", return_value=[item]*11), patch.object(
+                    d, "verify", return_value=[item]) as verify:
+                d.wikidata_refresh(sp, self.cfg, None, self.conn, 1)
+                self.assertFalse(d.qc.read(self.cfg, "wikidata-leads"))
+                d.wikidata_refresh(sp, self.cfg, None, self.conn, 1)
+                d.wikidata_refresh(sp, self.cfg, None, self.conn, 1)
+                self.assertEqual(verify.call_count, 2)
+                self.assertEqual(d.qc.read(self.cfg, "wikidata-leads")["results"]["3"]["wikidata"], "Q51")
+                self.assertEqual(self.conn.execute("SELECT count(*) FROM episodes").fetchone()[0], 0)
+
+    def test_table_upload_log(self):
+        for line in ["| 2006-02-15 10:25 || 0×0 (4529865 bytes) ||",
+                     "| 10:25, 15 February 2006 || 4529865 bytes ||"]:
+            raw = "{{Original upload log}}\n" + line
+            page = dict(revisions=[dict(slots=dict(main=dict(content=raw)))])
+            cutoff = "2014-01-01T00:00:00Z"
+            self.assertEqual(d.qc.transfer_cutoff(page, 4529865, cutoff), "2006-02-15T10:25:00Z")
+            self.assertEqual(d.qc.transfer_cutoff(page, 529865, cutoff), cutoff)
 
     def test_credit(self):
         self.assertEqual(d.credited_reader({}, "Article read aloud by Jules Ismail."), "Jules Ismail")

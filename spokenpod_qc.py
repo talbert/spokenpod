@@ -109,12 +109,16 @@ def transfer_cutoff(page, size, fallback):
         return fallback
     dates = set()
     for line in log[1].splitlines():
-        match = re.match(r"^\* (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) ", line)
-        if match and "(%s bytes)" % size in line:
-            try:
-                dates.add(datetime.strptime(match[1], "%Y-%m-%d %H:%M").strftime("%Y-%m-%dT%H:%M:00Z"))
-            except ValueError:
-                continue
+        if not re.search(r"(?<!\d)%s bytes\b" % re.escape(str(size)), line):
+            continue
+        for pattern, fmt in ((r"^[*|] (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) ", "%Y-%m-%d %H:%M"),
+                             (r"^\| (\d{2}:\d{2}, \d{1,2} [A-Za-z]+ \d{4}) \|\|", "%H:%M, %d %B %Y")):
+            match = re.match(pattern, line)
+            if match:
+                try:
+                    dates.add(datetime.strptime(match[1], fmt).strftime("%Y-%m-%dT%H:%M:00Z"))
+                except ValueError:
+                    continue
     return min(fallback, dates.pop()) if fallback and len(dates) == 1 else fallback
 
 
@@ -421,6 +425,10 @@ def dashboard(cfg, rows):
                                                        (other["pageid"], other["recorded_date"]))
     inv = read(cfg, "inventory")
     known = {r["pageid"] for r in rows}
+    for pid, lead in read(cfg, "wikidata-leads").get("results", {}).items():
+        if int(pid) not in known:
+            groups["Wikidata listening review"].append("#%s %s | %s | %s" % (
+                pid, lead["article"], lead["wikidata"], lead["file"] + " | " + lead["sha"]))
     for pid, lead in read(cfg, "leads").get("results", {}).items():
         if int(pid) not in known:
             section = "Two-source leads" if lead["listed"] else "Article audio leads"
