@@ -316,6 +316,7 @@ class Admin:
             print("3. Full podcast status")
             print("4. Traffic reports")
             print("5. Maintenance")
+            print("6. Quality control")
             print("0. Exit")
             choice = ask("\nChoose: ")
             if choice == "1":
@@ -330,9 +331,44 @@ class Admin:
                 self.traffic_menu()
             elif choice == "5":
                 self.maintenance_menu()
+            elif choice == "6":
+                self.quality_menu()
             elif choice in ("0", "q", "quit", "exit"):
                 clear()
                 return
+
+    def quality_menu(self) -> None:
+        from types import SimpleNamespace
+        from contextlib import closing
+        import spokenpod_qc as qc
+
+        with closing(readonly_db(self.paths["catalog"])) as conn:
+            rows = conn.execute("SELECT * FROM episodes ORDER BY published_at DESC").fetchall()
+        summary, groups = qc.dashboard(SimpleNamespace(data_dir=self.paths["data"]), rows)
+        while True:
+            self.header("Quality control")
+            print(summary)
+            print("Review leads only. Files and release status stay unchanged.")
+            names = sorted(groups)
+            for index, name in enumerate(names, 1):
+                print("%2d. %-28s %4d" % (index, name, len(groups[name])))
+            choice = ask("Select a group or 0 to return: ")
+            if choice in ("", "0", "b", "back"):
+                return
+            if not choice.isdecimal() or not 1 <= int(choice) <= len(names):
+                continue
+            name = names[int(choice) - 1]
+            query = ask("Filter by name or ID (Enter for all): ").casefold()
+            lines = [line for line in groups[name] if query in line.casefold()]
+            for start in range(0, len(lines), 15):
+                self.header(name)
+                for line in lines[start:start+15]:
+                    print("".join(ch if ch.isprintable() else " " for ch in line))
+                if start + 15 < len(lines) and ask("Enter for more or b to stop: "):
+                    break
+            else:
+                print("%d results" % len(lines))
+                pause()
 
     def traffic_menu(self) -> None:
         while True:

@@ -30,7 +30,7 @@ say()  { printf '\n== %s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
-for f in spokenpod.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh config.example.ini apache-podcast.conf index.html \
+for f in spokenpod.py spokenpod_qc.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh config.example.ini apache-podcast.conf index.html \
     assets/cover-podcast.jpg assets/favicon.ico assets/favicon-16.png \
     assets/favicon-32.png assets/apple-touch-icon.png; do
     [ -f "$HERE/$f" ] || { echo "missing $f next to this script"; exit 1; }
@@ -46,13 +46,13 @@ echo "ok: requests ffmpeg mutagen Chromaprint mod_wsgi"
 
 say "2/8 code -> /opt/spokenpod (git-tracked)"
 install -d /opt/spokenpod /etc/spokenpod
-install -m 0755 "$HERE/spokenpod.py" "$HERE/spokenpod_admin.py" "$HERE/social_api.py" \
+install -m 0755 "$HERE/spokenpod.py" "$HERE/spokenpod_qc.py" "$HERE/spokenpod_admin.py" "$HERE/social_api.py" \
     "$HERE/cron-dispatch.sh" "$HERE/prepare-backlog.sh" /opt/spokenpod/
 ln -sfn /opt/spokenpod/spokenpod_admin.py /usr/local/bin/spokenpod-admin
 if command -v git >/dev/null 2>&1; then
     ( cd /opt/spokenpod
       [ -d .git ] || git init -q
-      git add spokenpod.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh
+      git add spokenpod.py spokenpod_qc.py spokenpod_admin.py social_api.py cron-dispatch.sh prepare-backlog.sh
       git -c user.name=deploy -c user.email=deploy@latrian \
           diff --cached --quiet 2>/dev/null || \
       git -c user.name=deploy -c user.email=deploy@latrian \

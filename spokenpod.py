@@ -73,6 +73,7 @@ Efficiency notes (KGF):
 from __future__ import annotations
 
 import argparse
+import spokenpod_qc as qc
 import configparser
 import hashlib
 import html
@@ -111,7 +112,7 @@ try:
 except ImportError:
     HAVE_MUTAGEN = False
 
-VERSION = "2.14.0"
+VERSION = "2.15.0"
 USER_AGENT_PRODUCT = "spokenpod"
 
 ALLOWED_API_HOSTS = {
@@ -1829,23 +1830,20 @@ def choose_revision(cfg: Config, session: requests.Session, article: str,
     return None, None
 
 
-def exact_revision_timestamp(
-        cfg: Config, session: requests.Session, rev_id: int
-        ) -> Optional[str]:
-    """Look up the timestamp for an explicit Commons oldid."""
+def verified_recording_revision(cfg, session, page, article, described, uploaded):
+    """A Commons permalink must belong to this article, including its namespace."""
+    def lookup(rid):
+        result = api_get(session, cfg.enwiki_api, {
+            "action": "query", "revids": str(rid), "prop": "revisions",
+            "rvprop": "ids|timestamp"})
+        return result.get("query", {}).get("pages", [])
     try:
-        data = api_get(session, cfg.enwiki_api, {
-            "action": "query", "revids": str(rev_id),
-            "prop": "revisions", "rvprop": "ids|timestamp"})
+        return qc.recording_revision(
+            page, article, described, uploaded, lookup,
+            lambda stamp: choose_revision(cfg, session, article, stamp))
     except EpisodeError as exc:
-        log.warning("exact revision lookup failed for oldid=%d: %s", rev_id, exc)
+        log.warning("recording revision lookup failed for %s: %s", article, exc)
         return None
-    pages = data.get("query", {}).get("pages", [])
-    if pages and not pages[0].get("missing"):
-        revisions = pages[0].get("revisions") or []
-        if revisions and int(revisions[0].get("revid") or 0) == int(rev_id):
-            return revisions[0].get("timestamp")
-    return None
 
 
 def revision_cutoff(recorded_date: Optional[str],
@@ -2099,7 +2097,7 @@ def enwiki_link_details(url: str
             title = ""
     oldid: Optional[int] = None
     raw_oldid = (query.get("oldid") or [""])[0]
-    if raw_oldid.isdigit() and int(raw_oldid) > 0:
+    if "diff" not in query and re.fullmatch(r"[1-9]\d{0,11}", raw_oldid):
         oldid = int(raw_oldid)
     return title or None, oldid
 
@@ -2746,7 +2744,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
            pageid: int) -> sqlite3.Row:
     data = api_get(session, cfg.commons_api, {
         "action": "query", "pageids": str(pageid),
-        "prop": "imageinfo|globalusage|categories",
+        "prop": "imageinfo|globalusage|categories|revisions",
+        "rvprop": "content", "rvslots": "main",
         "iiprop": "url|size|sha1|mime|timestamp|user|extmetadata",
         "iiextmetadatafilter":
             "Artist|LicenseShortName|LicenseUrl|UsageTerms|ImageDescription|"
@@ -2779,6 +2778,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     license_url = ext.get("LicenseUrl", "").strip()
     raw_description = ext.get("ImageDescription", "")
     commons_description = strip_html(raw_description, max_len=5000)
+    artist = qc.transfer_reader(strip_html(ext.get("Artist", "")), commons_description,
+                                page.get("title", "")) or artist
     commons_categories = sorted({
         cat.get("title", "") for cat in page.get("categories", [])
         if cat.get("title")}, key=str.casefold)
@@ -2820,17 +2821,18 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
                 article_class = best_class(wpages[0].get("pageassessments"))
         except EpisodeError as exc:
             log.warning("enwiki enrichment failed for %s: %s", article_title, exc)
-        if resolution["rev_id"]:
-            rev_id = int(resolution["rev_id"])
-            rev_ts = exact_revision_timestamp(cfg, session, rev_id)
-            rev_source = "commons-description"
+        exact = verified_recording_revision(
+            cfg, session, page, article_title, resolution["rev_id"], ii.get("timestamp"))
+        if exact:
+            rev_id, rev_ts, rev_source = exact
         else:
-            cutoff = revision_cutoff(
+            cutoff = min(filter(None, (first_ts, revision_cutoff(
                 resolution["recorded_date"], resolution["date_precision"],
-                first_ts)
-            rev_id, rev_ts = choose_revision(
-                cfg, session, article_title, cutoff)
-            rev_source = "recording-date" if cutoff != first_ts else "upload-time"
+                first_ts))), default="")
+            original = qc.transfer_cutoff(page, ii.get("size"), cutoff)
+            rev_id, rev_ts = choose_revision(cfg, session, article_title, original)
+            rev_source = ("upload-time" if original != cutoff or cutoff == first_ts
+                          else "recording-date")
         if rev_id:
             rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
 
@@ -2881,10 +2883,11 @@ def refresh_article_association_for_publish(
     try:
         data = api_get(session, cfg.commons_api, {
             "action": "query", "pageids": str(pageid),
-            "prop": "globalusage|categories|imageinfo",
+            "prop": "globalusage|categories|imageinfo|revisions",
+            "rvprop": "content", "rvslots": "main",
             "guprop": "url|namespace", "gunamespace": "0", "gulimit": "500",
             "clshow": "!hidden", "cllimit": "max",
-            "iiprop": "extmetadata", "iilimit": "1",
+            "iiprop": "extmetadata|sha1", "iilimit": "1",
             "iiextmetadatafilter": "ImageDescription|DateTimeOriginal"})
     except EpisodeError as exc:
         log.warning("article association recheck failed for %s: %s",
@@ -2945,21 +2948,22 @@ def refresh_article_association_for_publish(
     old_article = (row["article_title"] or "").replace("_", " ").strip()
     rev_id, rev_ts, rev_url = row["rev_id"], row["rev_ts"], row["rev_url"]
     rev_source = row["rev_source"] or ""
-    if resolution["rev_id"]:
-        exact_rev = int(resolution["rev_id"])
-        rev_ts = (rev_ts if int(rev_id or 0) == exact_rev
-                  else exact_revision_timestamp(cfg, session, exact_rev))
-        rev_id = exact_rev
-        rev_source = "commons-description"
+    same_media = bool(infos and row["sha1"] and infos[0].get("sha1") == row["sha1"])
+    exact = verified_recording_revision(
+        cfg, session, page, article, resolution["rev_id"], row["upload_ts"]
+    ) if same_media and row["status"] != ST_PUBLISHED else None
+    if exact:
+        rev_id, rev_ts, rev_source = exact
         rev_url = "https://en.wikipedia.org/w/index.php?oldid=%d" % rev_id
-    elif not rev_id or (article != old_article
-                        and rev_source != "commons-description"):
+    elif not rev_id or article_key(article) != article_key(old_article):
         fallback_ts = (
             row["first_upload_ts"] or row["upload_ts"]
             or row["cm_timestamp"] or "")
         cutoff = revision_cutoff(
             resolution["recorded_date"], resolution["date_precision"],
             fallback_ts)
+        if fallback_ts and cutoff > fallback_ts:
+            cutoff = fallback_ts
         rev_id, rev_ts = choose_revision(
             cfg, session, article, cutoff)
         rev_source = (
@@ -4225,6 +4229,10 @@ def prepare_episode(cfg: Config, session: requests.Session,
                 " source_duration_s=COALESCE(source_duration_s,?), prepared_at=?,"
                 " attempts=0, last_error=NULL, updated_at=? WHERE pageid=?",
                 (ST_PREPARED, fname, size, duration, duration, now, now, pageid))
+        try:
+            qc.audio(cfg, pageid, os.path.join(cfg.prepared_audio_dir, fname), duration)
+        except Exception as exc:
+            log.warning("prepared audio QC pending for %s: %s", pageid, exc)
         log.info("prepared: %s (%s, %.1f MB)", row["episode_title"],
                  hms(duration), size / 1048576.0)
         time.sleep(1.0)  # politeness between full-file downloads
@@ -4271,6 +4279,10 @@ def publish_prepared(cfg: Config, session: requests.Session,
         require(os.path.isfile(public), "prepared MP3 exists before publication")
         embed_id3_chapters(cfg, public, row)
         size = os.path.getsize(public)
+        try:
+            qc.audio(cfg, pageid, public, row["duration_s"])
+        except Exception as exc:
+            log.warning("audio QC pending for %s: %s", pageid, exc)
         now = iso(utcnow())
         with conn:
             conn.execute(
@@ -4643,7 +4655,10 @@ def episode_description(cfg: Config, row: sqlite3.Row) -> str:
     credit = ["Read by %s. Recorded %s; the article may have changed since."
               % (row["artist"] or "a Wikipedia volunteer", recorded_when(cfg, row))]
     if row["rev_url"]:
-        credit.append("The article as it stood when recorded: %s" % row["rev_url"])
+        reference = ("Estimated article revision" if row["rev_source"] in
+                     ("talk-timestamp", "recording-date", "upload-time")
+                     else "The article as it stood when recorded")
+        credit.append("%s: %s" % (reference, row["rev_url"]))
     if row["article_url"]:
         credit.append("Article today: %s" % row["article_url"])
     if row["desc_url"]:
@@ -4654,7 +4669,7 @@ def episode_description(cfg: Config, row: sqlite3.Row) -> str:
     credit.append(lic + ". This episode is a format-shifted (MP3) copy "
                         "redistributed under the same license.")
     if row["images_json"]:
-        credit.append("Chapter images come from the recorded article via "
+        credit.append("Chapter images come from "
                       "Wikimedia Commons; each chapter links its file page "
                       "for credits.")
     parts.append(" ".join(credit))
@@ -5227,9 +5242,26 @@ def _episode_entry(cfg: Config, r: sqlite3.Row, detail: bool = False) -> str:
         links.append("<a href=\"%s\">Permalink</a>" % e(permalink))
     links.append("<a href=\"%s\">MP3</a>" % e(audio_href))
     if r["rev_url"]:
-        links.append("<a href=\"%s\">Article as recorded</a>" % e(r["rev_url"]))
+        label = ("Estimated revision" if r["rev_source"] in ("talk-timestamp", "recording-date", "upload-time")
+                 else "Article as recorded")
+        links.append('<a href="%s">%s</a>' % (e(r["rev_url"]), label))
     if r["article_url"]:
         links.append("<a href=\"%s\">Article today</a>" % e(r["article_url"]))
+    if detail and r["rev_id"]:
+        comparison = qc.text_record(cfg, r)
+        if comparison.get("current"):
+            links.append('<a href="https://en.wikipedia.org/w/index.php?oldid=%d&amp;diff=%d">'
+                         'Compare changes</a>' % (r["rev_id"], comparison["current"]))
+            match = comparison.get("match")
+            if match is not None:
+                checked = datetime.fromtimestamp(comparison["checked"], timezone.utc)
+                note = "Article text has changed substantially. " if match < 75 else ""
+                summary += (
+                    '<p class="entryline">%s%.1f%% of five-word phrases overlap '
+                    'between the linked revision and the article checked on %s. '
+                    '<a href="https://en.wikipedia.org/w/index.php?oldid=%d">'
+                    'View that version</a></p>' % (
+                        note, match, checked.strftime("%B %d, %Y"), comparison["current"]))
     if r["desc_url"]:
         links.append("<a href=\"%s\">Recording on Commons</a>" % e(r["desc_url"]))
     if r["license_url"]:
@@ -5693,6 +5725,10 @@ def cmd_refresh(cfg: Config) -> int:
     stats = select_and_publish(cfg, session, conn, include_archive=False)
     render_chapters(cfg, conn)
     render_feed(cfg, conn)
+    try:
+        qc.refresh(sys.modules[__name__], cfg, session, conn)
+    except Exception as exc:
+        log.warning("quality checks deferred: %s", exc)
     render_site(cfg, conn)
     log.info("refresh complete: %d new-upload published, %d held, "
              "%d source-policy exclusion(s), %d derivative duplicate(s) suppressed, "

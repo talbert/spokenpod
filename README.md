@@ -14,7 +14,10 @@ settings, artwork, publishing schedule and recovery checks.
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
   genuinely new uploads promptly. One daily `run` uses a persistent runtime
   balance to average about 30 minutes per Mountain calendar day.
-  Single file, stdlib + `requests`, state in one SQLite database.
+  Requires `spokenpod_qc.py` alongside the main script.
+* `spokenpod_qc.py` performs recording checks and stores private JSON results
+  in the configured data directory under `quality/`. Keep these records with
+  the database when backing up the service.
 * `social_api.py`, a small WSGI app for votes and comments. Optional: the
   site hides those widgets automatically when the API is absent.
 * `spokenpod_admin.py` provides a terminal menu for inspecting the catalog,
@@ -85,7 +88,7 @@ page and cron settings. Review it separately before considering reuse.
 pipeline_user=$(id -un)
 sudo install -d /opt/spokenpod /etc/spokenpod
 sudo install -d -o "$pipeline_user" /var/lib/spokenpod /var/www/podcast /var/www/podcast/art
-sudo install -m 0755 spokenpod.py spokenpod_admin.py social_api.py \
+sudo install -m 0755 spokenpod.py spokenpod_qc.py spokenpod_admin.py social_api.py \
   cron-dispatch.sh prepare-backlog.sh /opt/spokenpod/
 sudo install -m 0644 assets/cover-podcast.jpg assets/favicon-16.png \
   assets/favicon-32.png assets/apple-touch-icon.png /var/www/podcast/art/
@@ -222,6 +225,45 @@ As the pipeline user, run `python3 /opt/spokenpod/spokenpod_admin.py`.
 The terminal menu covers held recordings, audit findings, evidence, article
 links, comment moderation and maintenance. Comment moderation uses sudo to
 access the Apache account's database. The console has no public web endpoint.
+
+### Quality control
+
+Choose **6. Quality control** to review issues by type, then filter by episode
+ID or title. The menu is read-only. A finding never removes an existing
+episode, changes the audio, or publishes an outside recording.
+
+* **Revision evidence.** The publisher checks recording-template identifiers
+  and direct recording links against English Wikipedia's article title,
+  namespace and media upload timestamp. Conflicting links and comparison URLs
+  cannot establish an exact revision. Date estimates are labeled separately.
+  The refresh job checks up to ten published Commons records per run, revisiting
+  each after 30 days. Corrections to published records require review.
+* **Audio.** FFmpeg measures the entire MP3 after encoding and after the final
+  tags are written. Check integrated loudness outside −23 to −12 LUFS, true
+  peaks at or above −0.2 dBTP, durations below ten seconds and long silences.
+  Segments at or below −50 dB lasting at least three seconds count toward silence.
+  Review a gap of ten seconds or total silence above 20%. High true peaks
+  warrant listening. They do not prove audible clipping.
+* **Article changes.** Each refresh checks up to five articles, revisiting
+  results after 14 days. Public episode pages compare pinned revisions of the
+  same Wikipedia page. The match is twice the number of shared five-word
+  phrases divided by the total phrases across both texts, counting repetitions.
+  Tables, references and navigation are filtered. Below 75% the page highlights
+  substantial change. This measures text overlap, not narrator accuracy.
+  Fewer than 40 words on either side suppresses the score.
+* **Discovery.** A daily index comparison and a weekly walk of English
+  Wikipedia's Spoken articles category find possible additions. The scan
+  resumes over several refreshes. Commons redirects and known page IDs are
+  checked before listing article-side candidates. A heuristic lead needs
+  at least 500,000 bytes and a filename signal. Curated matches bypass this
+  size test. Check the audio, license, reader and article before any import.
+* **Artwork and credits.** Review missing covers with available candidates,
+  stored image filenames absent from the recorded revision, possible reader
+  issues and newer recordings. File renames can cause false positives.
+
+Run `python3 test_spokenpod_qc.py` from the checkout for offline checks.
+Deploy the three Python files together. The existing refresh schedule performs
+the checks without another daemon or public admin endpoint.
 
 ## How images and chapters work (and their honest limits)
 
