@@ -246,6 +246,7 @@ def refresh(sp, cfg, session, conn):
     revision_audit(sp, cfg, session, rows)
     category_batch(sp, cfg, session, rows)
     check_leads(sp, cfg, session, rows)
+    speech_batch(sp, cfg, session, rows)
     for r in rows:
         if r["status"] == "published":
             path = Path(cfg.audio_dir) / r["mp3_file"]
@@ -264,12 +265,104 @@ def refresh(sp, cfg, session, conn):
                 break
 
 
+TTS = "Text-to-speech"
+MAYBE_TTS = "Possible text-to-speech"
+
+
+def speech_signal(row):
+    """Return review group and source evidence. Only explicit attribution gates publication."""
+    data = dict(row)
+
+    def clean(value):
+        return re.sub(r"[\W_]+", " ", (value or "").casefold()).strip()
+
+    artist = clean(data.get("artist"))
+    filename = clean((data.get("commons_title") or "").removeprefix("File:"))
+    if re.match(r"wikitts\b", artist):
+        return TTS, "Artist credits WikiTTS"
+    if artist.startswith("ttsreader text to speech"):
+        return TTS, "Artist credits TTSReader Text To Speech"
+    if re.match(r"(?:speaker )?elevenlabs text to speech generator\b", artist):
+        return TTS, "Artist credits ElevenLabs text-to-speech generator"
+    if filename.startswith("wikitts "):
+        return TTS, "Commons filename identifies WikiTTS"
+    cats = data.get("commons_categories_json") or []
+    if isinstance(cats, str):
+        try:
+            cats = json.loads(cats)
+        except ValueError:
+            cats = []
+    for cat in cats if isinstance(cats, list) else []:
+        if isinstance(cat, str) and re.search(
+                r"^(?:category )?(?:(?:spoken .* using (?:english language )?)?"
+                r"(?:speech synthesis|text to speech)(?: sounds| audio files)?|ai generated voices?)$", clean(cat)):
+            return TTS, "Commons category " + cat.removeprefix("Category:")
+    description = clean(data.get("commons_description"))
+    if not re.search(r"\b(?:not|never|without|isn t|wasn t)\b", description):
+        for pattern, label in (
+                (r"\bconverted with text2audio\b", "text2audio conversion"),
+                (r"\bautomatic transcription .{0,100}\bfestival\b.{0,90}\bvoice\b", "Festival voice"),
+                (r"\baccent (?:infofield )?microsoft speech synthesis engine\b", "Microsoft Speech Synthesis Engine"),
+                (r"^(?:english )?text to speech of\b", "text-to-speech recording")):
+            if re.search(pattern, description):
+                return TTS, "Description identifies " + label
+    engine = (r"(?:ai (?:generated )?(?:voice|narration)|synthe(?:tic|sized|sised) voice|"
+              r"piper tts|elevenlabs|amazon polly|sonitranslate|dectalk|wikitts|ttsreader|text to speech|speech synthesis|tts)\b")
+    credit = re.compile(r"\b(?:read|narrated|spoken|voiced|generated|recorded|created) "
+                        r"(?:by|with|using|via) (?:an? |the )?" + engine)
+    for field, value in (("Artist", artist), ("Description", description),
+                         ("Filename", filename)):
+        match = credit.search(value)
+        if match and not re.search(r"\b(?:not|never|without|isn t|wasn t)\b", value):
+            return TTS, field + " credits " + match.group()
+    if re.search(r"\b(?:tts|text to speech|speech synthesis|elevenlabs|wikitts)\b", artist):
+        return MAYBE_TTS, "Check synthesis reference in artist credit"
+    if re.search(r"texttospeech|text to speech of |\b(?:tts|ai voice|piper tts|dectalk|sonitranslate)\b", filename):
+        return MAYBE_TTS, "Filename suggests synthesis, verify by listening"
+    return "", ""
+
+
+def commons_speech(page):
+    info = (page.get("imageinfo") or [{}])[0].get("extmetadata") or {}
+
+    def plain(key):
+        return html.unescape(re.sub(r"<[^>]*>", " ", info.get(key, {}).get("value", "")))
+
+    return speech_signal(dict(commons_title=page["title"], artist=plain("Artist"),
+                              commons_description=plain("ImageDescription"),
+                              commons_categories_json=[c["title"] for c in page.get("categories", [])]))
+
+
+def speech_batch(sp, cfg, session, rows):
+    """Revisit older catalog rows, including those with incomplete stored credits."""
+    state = read(cfg, "speech").get("results", {})
+    now = time.time()
+    due = [str(r["pageid"]) for r in rows
+           if now - state.get(str(r["pageid"]), {}).get("at", 0) > 30 * 86400]
+    if due:
+        data = sp.api_get(session, cfg.commons_api, dict(
+            action="query", prop="imageinfo|categories", cllimit="max", iiprop="extmetadata",
+            iiextmetadatafilter="Artist|ImageDescription", pageids="|".join(due[:25])))
+        for page in data["query"]["pages"]:
+            if page.get("pageid"):
+                state[str(page["pageid"])] = dict(at=now, signal=commons_speech(page))
+        save(cfg, "speech", dict(results=state))
+
+
 def dashboard(cfg, rows):
     """Group evidence for manual review. Never change a release here."""
     groups = collections.defaultdict(list)
     peer = collections.defaultdict(list)
     public = [r for r in rows if r["status"] == "published"]
+    evidence = read(cfg, "speech").get("results", {})
     for r in rows:
+        group, reason = speech_signal(r)
+        cached = evidence.get(str(r["pageid"]), {}).get("signal")
+        if cached and (cached[0] == TTS or not group):
+            group, reason = cached
+        if group:
+            groups[group].append("#%s [%s] %s | %s" % (
+                r["pageid"], r["status"], r["commons_title"], reason))
         if r["article_title"] and r["status"] in ("prepared", "published"):
             peer[title_key(r["article_title"])].append(r)
         if r["status"] == "prepared":
@@ -331,7 +424,9 @@ def dashboard(cfg, rows):
     for pid, lead in read(cfg, "leads").get("results", {}).items():
         if int(pid) not in known:
             section = "Two-source leads" if lead["listed"] else "Article audio leads"
-            groups[section].append("#%s %s | %s" % (pid, lead["article"], lead["file"]))
+            group, reason = lead.get("signal", ("", ""))
+            groups[group or section].append("#%s [discovery] %s | %s" % (
+                pid, lead["article"], lead["file"] + (" | " + reason if reason else "")))
     seen = {title_key(name).casefold() for name in read(cfg, "category").get("missing", {})}
     for lead in inv.get("missing", []):
         if lead["file"].casefold() not in seen:
@@ -373,7 +468,7 @@ def check_leads(sp, cfg, session, rows, budget=2):
     index = read(cfg, "inventory")
     if not article or not index:
         return
-    cycle = article["checked"]
+    cycle = [article.get("checked"), 2]
     if read(cfg, "leads").get("cycle") == cycle:
         return
     pending = read(cfg, "leads-pending")
@@ -388,7 +483,8 @@ def check_leads(sp, cfg, session, rows, budget=2):
             save(cfg, "leads", pending)
             return
         data = sp.api_get(session, cfg.commons_api, dict(
-            action="query", prop="imageinfo", iiprop="size|mime|url", iilimit="1",
+            action="query", prop="imageinfo|categories", cllimit="max", iilimit="1",
+            iiprop="size|mime|url|extmetadata", iiextmetadatafilter="Artist|ImageDescription",
             redirects="1", titles="|".join("File:" + k for k, _ in batch)))["query"]
         redirects = {d["from"]: d["to"] for d in data.get("redirects", [])}
         pages = {p["title"]: p for p in data.get("pages", [])}
@@ -402,12 +498,13 @@ def check_leads(sp, cfg, session, rows, budget=2):
             if not info.get("mime", "").startswith(("audio/", "application/ogg")):
                 continue
             listed = sp.article_key(name) in curated
-            if not listed and (info.get("size", 0) < 500000 or not (
+            signal = commons_speech(record)
+            if not signal[0] and not listed and (info.get("size", 0) < 500000 or not (
                     re.search(r"article|spoken|wiki|^en-", name, re.I) or
                     sp.article_key(title) in sp.article_key(name))):
                 continue
             pending["results"][str(pid)] = dict(file=record["title"], article=title,
-                                               listed=listed, size=info.get("size", 0))
+                                               listed=listed, signal=signal, size=info.get("size", 0))
         pending["offset"] += len(batch)
         save(cfg, "leads-pending", pending)
 

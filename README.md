@@ -232,6 +232,13 @@ Choose **6. Quality control** to review issues by type, then filter by episode
 ID or title. The menu is read-only. A finding never removes an existing
 episode, changes the audio, or publishes an outside recording.
 
+* **Text-to-speech.** Review explicit narration credits and speech synthesis
+  categories separately from possible matches. The dashboard shows source IDs,
+  status and evidence. It checks stored metadata and revisits up to 25 catalog
+  files per refresh on a 30-day cycle. Flagged Commons discoveries appear
+  outside the ordinary lead lists. These are metadata checks. Unmarked audio
+  can still be synthetic. Only explicit evidence in source screening is
+  eligible for automatic exclusion when `exclude_speech_synthesis` is enabled.
 * **Revision evidence.** The publisher checks recording-template identifiers
   and direct recording links against English Wikipedia's article title,
   namespace and media upload timestamp. Conflicting links and comparison URLs

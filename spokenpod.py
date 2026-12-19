@@ -3052,29 +3052,8 @@ def _json_string_list(value: Any) -> List[str]:
 
 
 def speech_synthesis_source_reason(row: Any) -> str:
-    """Identify unmistakable text-to-speech recordings from Commons metadata.
-
-    Commons may put synthetic recordings directly in the broad spoken-English
-    category, so category membership cannot be the only eligibility boundary.
-    Keep this deliberately narrow: the recording must identify WikiTTS,
-    TTSReader, text-to-speech, or a speech-synthesis category explicitly.
-    """
-    artist = _content_text(row["artist"] or "")
-    if "wikitts" in artist:
-        return "Artist credits WikiTTS"
-    if "ttsreader text to speech" in artist:
-        return "Artist credits TTSReader Text To Speech"
-
-    commons_title = (row["commons_title"] or "").casefold()
-    filename = commons_title.removeprefix("file:").lstrip()
-    if filename.startswith("wikitts ") or filename.startswith("wikitts_"):
-        return "Commons filename identifies WikiTTS"
-
-    for category in _json_string_list(row["commons_categories_json"]):
-        normalized = _content_text(category.removeprefix("Category:"))
-        if "speech synthesis" in normalized or "text to speech" in normalized:
-            return "Commons category identifies speech synthesis"
-    return ""
+    group, reason = qc.speech_signal(row)
+    return reason if group == qc.TTS else ""
 
 
 def non_article_source_reason(row: sqlite3.Row) -> str:
@@ -3503,7 +3482,7 @@ def screen_episode_content(cfg: Config, session: requests.Session,
         return row
     row = refresh_article_association_for_publish(cfg, session, conn, pageid)
     # The recheck can supply a description missing from a prepared record.
-    if non_article_source_reason(row) and exclude_ineligible_source(cfg, conn, row):
+    if exclude_ineligible_source(cfg, conn, row):
         return conn.execute(
             "SELECT * FROM episodes WHERE pageid=?", (pageid,)).fetchone()
     if row["content_review"] in (REVIEW_APPROVED_CLEAN,
