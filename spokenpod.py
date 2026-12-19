@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import argparse
 import spokenpod_qc as qc
+import spokenpod_discovery as discovery
 import configparser
 import hashlib
 import html
@@ -1198,6 +1199,12 @@ CREATE TABLE IF NOT EXISTS episodes (
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes(status);
 CREATE INDEX IF NOT EXISTS idx_episodes_pub    ON episodes(published_at);
+CREATE TABLE IF NOT EXISTS archive_sources (
+    pageid INTEGER PRIMARY KEY REFERENCES episodes(pageid) ON DELETE CASCADE,
+    article TEXT NOT NULL, reference_rev INTEGER NOT NULL, linked INTEGER NOT NULL,
+    listed INTEGER NOT NULL, sha1 TEXT NOT NULL, license TEXT NOT NULL,
+    sampled INTEGER NOT NULL, checked TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS content_category_cache (
     wiki        TEXT NOT NULL,
@@ -1666,9 +1673,7 @@ def sparql_get(session: requests.Session, endpoint: str, query: str,
 
 def scan_categories(cfg: Config, session: requests.Session,
                     conn: sqlite3.Connection) -> Tuple[int, int]:
-    """Full scan of every configured category. Invariant afterwards: the set of
-    non-gone rows equals the current category membership (plus anything already
-    published, which we keep serving even if the source vanishes)."""
+    """Scan Commons categories, retaining independent archive discoveries."""
     epoch = get_epoch(cfg, conn)
     now_iso = iso(utcnow())
     seen: List[Tuple[int]] = []
@@ -1725,7 +1730,8 @@ def scan_categories(cfg: Config, session: requests.Session,
         conn.executemany("INSERT OR IGNORE INTO seen_now(pid) VALUES (?)", seen)
         gone = conn.execute(
             "UPDATE episodes SET status=?, updated_at=? WHERE status IN (?,?) "
-            "AND pageid NOT IN (SELECT pid FROM seen_now)",
+            "AND pageid NOT IN (SELECT pid FROM seen_now) "
+            "AND pageid NOT IN (SELECT pageid FROM archive_sources)",
             (ST_GONE, now_iso, ST_DISCOVERED, ST_ERROR)).rowcount
     if gone:
         log.info("marked %d unpublished file(s) gone (left the category/deleted)", gone)
@@ -2393,7 +2399,7 @@ def parse_spoken_articles_catalog(
             if not filename or not article:
                 continue
             key = article_key(filename)
-            candidate = {"article": article, "section": section}
+            candidate = {"article": article, "section": section, "file": filename}
             existing = catalog.setdefault(key, [])
             if not any(article_key(item["article"]) == article_key(article)
                        for item in existing):
@@ -2762,6 +2768,9 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
     if not infos:
         raise EpisodeError("no imageinfo for pageid %d" % pageid)
     ii = infos[0]  # newest version: what we download
+    proof = conn.execute("SELECT sha1,license FROM archive_sources WHERE pageid=?", (pageid,)).fetchone()
+    if proof and proof["sha1"] != (ii.get("sha1") or "").lower():
+        raise EpisodeError("Archive source changed since verification. Review the replacement.")
 
     file_url = ii.get("url", "")
     host = urlparse(file_url).hostname or ""
@@ -2775,6 +2784,8 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         ii.get("user", "") or "a Wikipedia volunteer"
     license_name = strip_html(ext.get("LicenseShortName", "")) or \
         strip_html(ext.get("UsageTerms", "")) or "see file page for license"
+    if proof and license_name != proof["license"]:
+        raise EpisodeError("Archive license changed since verification. Review the source.")
     license_url = ext.get("LicenseUrl", "").strip()
     raw_description = ext.get("ImageDescription", "")
     commons_description = strip_html(raw_description, max_len=5000)
@@ -2791,6 +2802,9 @@ def enrich(cfg: Config, session: requests.Session, conn: sqlite3.Connection,
         cfg, session, page, row["commons_title"],
         description_html=raw_description,
         date_text=ext.get("DateTimeOriginal", ""))
+    if proof:
+        artist = discovery.credited_reader(page, commons_description) or artist
+        discovery.preserve_reference(sys.modules[__name__], conn, pageid, resolution)
     article_title, article_url = resolution["article"], resolution["url"]
     resolved_article = article_title
     article_title, series_corrected = canonical_multipart_article(
@@ -2909,6 +2923,7 @@ def refresh_article_association_for_publish(
         cfg, session, page, row["commons_title"],
         description_html=raw_description,
         date_text=(ext.get("DateTimeOriginal") or {}).get("value", ""))
+    discovery.preserve_reference(sys.modules[__name__], conn, pageid, resolution)
     article, current_article_url = (
         resolution["article"], resolution["url"])
     resolved_article = article
@@ -5708,7 +5723,23 @@ def cmd_refresh(cfg: Config) -> int:
         qc.refresh(sys.modules[__name__], cfg, session, conn)
     except Exception as exc:
         log.warning("quality checks deferred: %s", exc)
+    try:
+        discovery.refresh(sys.modules[__name__], cfg, session, conn)
+    except Exception as exc:
+        log.warning("archive discovery deferred: %s", exc)
     render_site(cfg, conn)
+    # Keep private archive preparation moving even between bulk runs.
+    if conn.execute(
+            "SELECT 1 FROM archive_sources JOIN episodes USING(pageid)"
+            " WHERE status IN (?,?) AND attempts<? LIMIT 1",
+            (ST_DISCOVERED, ST_ERROR, cfg.max_attempts)).fetchone():
+        try:
+            prep_lock = acquire_file_lock(cfg.prepare_lock_path)
+        except FatalError:
+            log.info("archive preparation already active")
+        else:
+            with prep_lock:
+                prepare_archive_backlog(cfg, session, conn, limit=1)
     log.info("refresh complete: %d new-upload published, %d held, "
              "%d source-policy exclusion(s), %d derivative duplicate(s) suppressed, "
              "%d/%d link holds released, %d/%d late repairs completed, %d failed",
@@ -6664,7 +6695,7 @@ def cmd_selftest() -> int:
 """
         catalog = parse_spoken_articles_catalog(sample)
         ensure(catalog[article_key("En-Minneapolis.ogg")][0] == {
-            "article": "Minneapolis", "section": "Geography"},
+            "article": "Minneapolis", "section": "Geography", "file": "En-Minneapolis.ogg"},
             "ordinary index rows retain article and section")
         ensure(catalog[article_key("Manchester (Part 1).ogg")][0]["article"]
                == "Manchester"

@@ -14,7 +14,7 @@ settings, artwork, publishing schedule and recovery checks.
 * `spokenpod.py`, the pipeline. Frequent cron'd `refresh` jobs scan and publish
   genuinely new uploads promptly. One daily `run` uses a persistent runtime
   balance to average about 30 minutes per Mountain calendar day.
-  Requires `spokenpod_qc.py` alongside the main script.
+  Requires `spokenpod_qc.py` and `spokenpod_discovery.py` alongside the main script.
 * `spokenpod_qc.py` performs recording checks and stores private JSON results
   in the configured data directory under `quality/`. Keep these records with
   the database when backing up the service.
@@ -88,7 +88,7 @@ page and cron settings. Review it separately before considering reuse.
 pipeline_user=$(id -un)
 sudo install -d /opt/spokenpod /etc/spokenpod
 sudo install -d -o "$pipeline_user" /var/lib/spokenpod /var/www/podcast /var/www/podcast/art
-sudo install -m 0755 spokenpod.py spokenpod_qc.py spokenpod_admin.py social_api.py \
+sudo install -m 0755 spokenpod.py spokenpod_discovery.py spokenpod_qc.py spokenpod_admin.py social_api.py \
   cron-dispatch.sh prepare-backlog.sh /opt/spokenpod/
 sudo install -m 0644 assets/cover-podcast.jpg assets/favicon-16.png \
   assets/favicon-32.png assets/apple-touch-icon.png /var/www/podcast/art/
@@ -263,7 +263,21 @@ episode, changes the audio, or publishes an outside recording.
   resumes over several refreshes. Commons redirects and known page IDs are
   checked before listing article-side candidates. A heuristic lead needs
   at least 500,000 bytes and a filename signal. Curated matches bypass this
-  size test. Check the audio, license, reader and article before any import.
+  size test. These filters only affect the dashboard. A separate weekly
+  pass checks both inventories in batches of up to 30 files per refresh,
+  including small recordings. Automatic archive enrollment requires an exact
+  spoken template link and an unambiguous matching index entry, a descriptive
+  narration credit, known license, and at least 90 seconds of audio. Synthetic
+  signals, multipart links, title collisions and duplicate hashes block
+  automatic enrollment. Review other candidates individually.
+
+  The archive_sources table records provenance. Its reference revision proves
+  the article link at discovery time and is separate from the recording's
+  historical revision. Category removal leaves these archive entries in place.
+  Changes in file hash or license stop preparation. Run the normal private
+  `prepare` command for bulk imports. Refresh prepares up to one queued work
+  when recovered files are waiting and the private worker is idle.
+  Center-out ordering and the existing runtime balance govern release.
 * **Artwork and credits.** Review missing covers with available candidates,
   stored image filenames absent from the recorded revision, possible reader
   issues and newer recordings. File renames can cause false positives.

@@ -232,9 +232,9 @@ def discover(sp, cfg, session, rows):
     if not catalog:
         return
     known = {sp.article_key(r["commons_title"].split(":", 1)[-1]) for r in rows}
-    missing = [{"file": name, "article": entry["article"]}
+    missing = [{"file": entry.get("file", name), "article": entry["article"]}
                for name, entries in catalog.items() if name not in known
-               for entry in entries if name.endswith((".ogg", ".oga", ".opus", ".mp3", ".wav"))]
+               for entry in entries if name.endswith((".ogg", ".oga", ".opus", ".mp3", ".wav", ".flac"))]
     save(cfg, "inventory", dict(indexed=len(catalog), missing=missing))
 
 
@@ -428,8 +428,9 @@ def dashboard(cfg, rows):
             groups[group or section].append("#%s [discovery] %s | %s" % (
                 pid, lead["article"], lead["file"] + (" | " + reason if reason else "")))
     seen = {title_key(name).casefold() for name in read(cfg, "category").get("missing", {})}
+    catalog_names = {r["commons_title"].split(":", 1)[-1].casefold() for r in rows}
     for lead in inv.get("missing", []):
-        if lead["file"].casefold() not in seen:
+        if lead["file"].casefold() not in seen and lead["file"].casefold() not in catalog_names:
             groups["Unverified index leads"].append("%s | %s" % (lead["article"], lead["file"]))
     return ("%d published | %d audio checks | %d text comparisons | %s indexed files" %
             (len(public), measured, scored, inv.get("indexed", "unknown")), dict(groups))
