@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+from types import SimpleNamespace
+from urllib.parse import quote, urlsplit
 import configparser
 import gzip
 import json
@@ -198,6 +201,32 @@ def merge_access_logs(paths: Sequence[Path], output: Any,
     return written
 
 
+def printable(value):
+    return "".join(ch if ch.isprintable() else " " for ch in str(value))
+
+
+def playback_links(data, item):
+    """Offer Commons MP3 and original only for the reviewed version."""
+    links = []
+    for page in data.get("query", {}).get("pages", []):
+        if page.get("pageid") != item["pid"]:
+            continue
+        for info in page.get("videoinfo", []):
+            if info.get("sha1") != item["sha"]:
+                continue
+            urls = [("MP3", d.get("src")) for d in info.get("derivatives", [])
+                    if d.get("type", "").startswith(("audio/mpeg", "audio/mp3"))]
+            urls.append(("Original", info.get("url")))
+            for label, url in urls:
+                if not url or not url.isprintable():
+                    continue
+                parts = urlsplit(url)
+                if (parts.scheme == "https" and parts.netloc == "upload.wikimedia.org"
+                        and parts.path.startswith("/wikipedia/commons/")):
+                    links.append((label, parts._replace(query="", fragment="").geturl()))
+    return links
+
+
 class Admin:
     def __init__(self, config_path: str):
         self.config = config_path
@@ -338,17 +367,17 @@ class Admin:
                 return
 
     def quality_menu(self) -> None:
-        from types import SimpleNamespace
-        from contextlib import closing
         import spokenpod_qc as qc
 
-        with closing(readonly_db(self.paths["catalog"])) as conn:
-            rows = conn.execute("SELECT * FROM episodes ORDER BY published_at DESC").fetchall()
-        summary, groups = qc.dashboard(SimpleNamespace(data_dir=self.paths["data"]), rows)
         while True:
+            with closing(readonly_db(self.paths["catalog"])) as conn:
+                rows = conn.execute("SELECT * FROM episodes ORDER BY published_at DESC").fetchall()
+            summary, groups = qc.dashboard(SimpleNamespace(data_dir=self.paths["data"]), rows)
             self.header("Quality control")
             print(summary)
-            print("Review leads only. Files and release status stay unchanged.")
+            print("Wikidata decisions affect the archive queue. Other reports are read-only.")
+            groups["Wikidata listening review"] = [
+                x for x in self.wikidata_items() if x["decision"] == "Pending"]
             names = sorted(groups)
             for index, name in enumerate(names, 1):
                 print("%2d. %-28s %4d" % (index, name, len(groups[name])))
@@ -358,6 +387,9 @@ class Admin:
             if not choice.isdecimal() or not 1 <= int(choice) <= len(names):
                 continue
             name = names[int(choice) - 1]
+            if name == "Wikidata listening review":
+                self.wikidata_menu()
+                continue
             query = ask("Filter by name or ID (Enter for all): ").casefold()
             lines = [line for line in groups[name] if query in line.casefold()]
             for start in range(0, len(lines), 15):
@@ -369,6 +401,126 @@ class Admin:
             else:
                 print("%d results" % len(lines))
                 pause()
+
+    def wikidata_items(self):
+        """Keep decisions outside the replaceable weekly report."""
+        import spokenpod_qc as qc
+
+        cfg = SimpleNamespace(data_dir=self.paths["data"])
+        with closing(readonly_db(self.paths["catalog"])) as conn:
+            known = {r[0] for r in conn.execute("SELECT pageid FROM episodes")}
+        items = []
+        for pid, lead in qc.read(cfg, "wikidata-leads").get("results", {}).items():
+            if (not pid.isdecimal() or int(pid) in known or lead.get("pid") != int(pid)
+                    or not re.fullmatch(r"Q[1-9][0-9]*", lead.get("wikidata", ""))
+                    or not re.fullmatch("[0-9a-f]{40}", lead.get("sha", ""))):
+                continue
+            key = "wd-review-%s-%s-%s" % (pid, lead["wikidata"], lead["sha"])
+            decision = qc.read(cfg, key).get("decision", "Pending")
+            items.append(dict(lead, key=key, decision=decision))
+        return sorted(items, key=lambda item: item["article"].casefold())
+
+    def listen(self, item):
+        """Send a browser-playable Wikimedia link to the SSH client."""
+        import spokenpod as sp
+
+        cfg = sp.Config(self.config)
+        try:
+            with sp.build_session(cfg) as session:
+                data = sp.api_get(session, cfg.commons_api, dict(
+                    action="query", prop="videoinfo", viprop="url|sha1|derivatives",
+                    pageids=str(item["pid"])), max_tries=2)
+            links = playback_links(data, item)
+        except (sp.EpisodeError, OSError, ValueError) as exc:
+            print("Could not verify playback. " + printable(exc))
+            return
+        if not links:
+            print("Recording unavailable or changed. Refresh the discovery report before approval.")
+            return
+        print("\nOpen a link in your browser to listen. On Mac, Command-click the URL.")
+        for label, url in links:
+            print(label)
+            print(url)
+
+    def wikidata_detail(self, item):
+        import spokenpod_qc as qc
+
+        pid = str(item["pid"])
+        while True:
+            self.header("Wikidata listening review")
+            print("#%s  %s  [%s]" % (pid, printable(item["article"]), item["decision"]))
+            print("%s  |  %s  |  %s" % (duration(item["duration"]), printable(item["artist"]),
+                                         printable(item["license"])))
+            print(printable(item["file"]))
+            print(textwrap.fill(printable(item["description"])[:550], WIDTH))
+            print("\nhttps://commons.wikimedia.org/?curid=" + pid)
+            print("https://www.wikidata.org/wiki/" + item["wikidata"])
+            print("https://en.wikipedia.org/wiki/" + quote(item["article"].replace(" ", "_")))
+            print("SHA-1  " + item["sha"])
+            rule()
+            print("[L] Listen   [A] Approve   [R] Reject   [D] Defer   [0] Back")
+            if item["decision"] != "Pending":
+                print("[U] Return to pending")
+            choice = ask("Choose: ").casefold()
+            if choice in ("0", "b", "back", ""):
+                return
+            if choice in ("l", "listen"):
+                self.listen(item)
+                pause()
+                continue
+            action = {"a": "Approve", "approve": "Approve", "r": "Rejected", "reject": "Rejected",
+                      "d": "Deferred", "defer": "Deferred", "u": "Pending", "undo": "Pending"}.get(choice)
+            if not action:
+                continue
+            if action == item["decision"]:
+                continue
+            if action == "Approve":
+                if not confirm("Listened in full and verified the article, reader and license? Queue for archive"):
+                    continue
+            elif action == "Rejected" and not confirm("Move this recording to Rejected"):
+                continue
+            if not any(x["key"] == item["key"] and x["decision"] == item["decision"]
+                       for x in self.wikidata_items()):
+                print("This review has changed. Reloading the list.")
+                pause()
+                return
+            if action == "Approve":
+                if self.podcast_command("import-reviewed", pid, item["wikidata"], item["sha"]):
+                    print("Import did not complete. Check the message above before retrying.")
+                else:
+                    print("Queued for normal archive screening. Nothing was published.")
+                pause()
+            else:
+                cfg = SimpleNamespace(data_dir=self.paths["data"])
+                qc.save(cfg, item["key"], dict(decision=action, pageid=item["pid"],
+                                               wikidata=item["wikidata"], sha=item["sha"]))
+            return
+
+    def wikidata_menu(self):
+        view, query = "Pending", ""
+        while True:
+            items = self.wikidata_items()
+            self.header("Wikidata listening review")
+            tabs = {"p": "Pending", "d": "Deferred", "r": "Rejected"}
+            print("   ".join("[%s] %s (%d)" % (key.upper(), tab, sum(
+                x["decision"] == tab for x in items)) for key, tab in tabs.items()))
+            print("\n" + view + (" matching " + printable(query) if query else ""))
+            visible = [x for x in items if x["decision"] == view and query in
+                       ("%s %s %s" % (x["article"], x["pid"], x["wikidata"])).casefold()]
+            for n, item in enumerate(visible, 1):
+                print("%3d. %s  #%s  %s" % (n, duration(item["duration"]), item["pid"],
+                                            printable(item["article"])))
+            if not visible:
+                print("No recordings here.")
+            choice = ask("\nRecording number, list letter, / to filter or 0 to return: ").casefold()
+            if choice in ("0", "b", "back", ""):
+                return
+            if choice in tabs:
+                view, query = tabs[choice], ""
+            elif choice == "/":
+                query = ask("Title or ID (Enter to clear): ").casefold()
+            elif choice.isdecimal() and len(choice) < 9 and 1 <= int(choice) <= len(visible):
+                self.wikidata_detail(visible[int(choice) - 1])
 
     def traffic_menu(self) -> None:
         while True:

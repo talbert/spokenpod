@@ -229,8 +229,8 @@ access the Apache account's database. The console has no public web endpoint.
 ### Quality control
 
 Choose **6. Quality control** to review issues by type, then filter by episode
-ID or title. The menu is read-only. A finding never removes an existing
-episode, changes the audio, or publishes an outside recording.
+ID or title. Only the Wikidata listening review has actions. No quality
+control action publishes a recording.
 
 * **Text-to-speech.** Review explicit narration credits and speech synthesis
   categories separately from possible matches. The dashboard shows source IDs,
@@ -286,10 +286,23 @@ episode, changes the audio, or publishes an outside recording.
   license, synthesis signals and duplicates are checked before listing leads.
   P989 can also point to a reading of the work an article describes.
 
-  In admin option 6, open **Wikidata listening review**. Listen to the entire
-  Commons file, compare it with the historical article and verify the reader
-  and license. To queue an accepted file, use the Commons page ID, Wikidata
-  item ID and reviewed SHA-1 shown in the report.
+  In admin option 6, open **Wikidata listening review**. Select a recording
+  by number, or use `/` to filter by title or ID. The group count shows pending
+  recordings. Inside it, P, D and R switch between pending, deferred and
+  rejected lists. After selecting a recording, use these actions.
+
+  * **L — Listen.** Open the verified MP3 or original Wikimedia URL in your
+    browser. Over SSH on a Mac, Command-click the link. Listen in full and
+    compare with the historical article, reader and license.
+  * **A — Approve.** Confirm to recheck the source and queue the recording.
+    The console supplies the identifiers automatically.
+  * **R — Reject** moves the candidate out of the pending list after confirmation.
+  * **D — Defer** saves the candidate for later. Use **U** on a deferred or
+    rejected entry to return it to pending.
+
+  Decisions are private to Wikidata review. They persist across weekly scans
+  for the same Commons ID, Wikidata item and audio hash. A replacement file
+  requires a fresh review. The equivalent standalone approval command is
 
   ```sh
   python3 /opt/spokenpod/spokenpod.py -c /etc/spokenpod/config.ini import-reviewed PAGEID QID SHA1
@@ -302,7 +315,7 @@ episode, changes the audio, or publishes an outside recording.
   stored image filenames absent from the recorded revision, possible reader
   issues and newer recordings. File renames can cause false positives.
 
-Run `python3 -m unittest test_spokenpod_qc test_spokenpod_discovery` from the
+Run `python3 -m unittest discover` from the
 checkout for offline checks. Deploy the pipeline, admin, discovery and QC
 modules together. The existing refresh schedule performs
 the checks without another daemon or public admin endpoint.
